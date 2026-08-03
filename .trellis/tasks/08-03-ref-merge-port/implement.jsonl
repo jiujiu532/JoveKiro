@@ -1,0 +1,14 @@
+{"file": ".trellis/spec/backend/credential-scheduling.md", "reason": "选号、throttle、self-heal 与 fallback 插入点"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "错误分类与重试边界"}
+{"file": ".trellis/spec/backend/anthropic-layer.md", "reason": "map_model、OpenAI 兼容层、请求路径"}
+{"file": ".trellis/spec/backend/persistence-guidelines.md", "reason": "config/credentials JSON 与 manager 落盘模式"}
+{"file": ".trellis/spec/backend/directory-structure.md", "reason": "kiro/admin 模块边界"}
+{"file": ".trellis/spec/frontend/index.md", "reason": "Admin UI 扩展入口"}
+{"file": ".trellis/tasks/08-03-ref-merge-port/prd.md", "reason": "需求与验收"}
+{"file": ".trellis/tasks/08-03-ref-merge-port/design.md", "reason": "架构与控制流"}
+{"file": ".trellis/tasks/08-03-ref-merge-port/implement.md", "reason": "分阶段实施清单"}
+{"file": ".trellis/tasks/08-03-ref-merge-port/research/endpoint-fallback-chain.md", "reason": "多端点降级证据"}
+{"file": ".trellis/tasks/08-03-ref-merge-port/research/retry-policy-merge.md", "reason": "RetryPolicy 默认对齐"}
+{"file": ".trellis/tasks/08-03-ref-merge-port/research/admin-ops-apis.md", "reason": "Stage A 运维 API"}
+{"file": ".trellis/tasks/08-03-ref-merge-port/research/model-mappings-vs-custom.md", "reason": "mappings 延后依据"}
+{"file": ".trellis/tasks/08-03-ref-merge-port/research/provider-control-flow.md", "reason": "统一控制流序"}

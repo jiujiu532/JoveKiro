@@ -27,20 +27,21 @@ use crate::kiro::provider::KiroProvider;
 use crate::kiro::token_manager::{
     IdcReloginCredentials, MultiTokenManager, RefreshTokenInvalidError,
 };
-use crate::model::config::Config;
+use crate::model::config::{Config, RetryMode};
 
 use super::error::AdminServiceError;
 use super::proxy_pool::{GetUrlResult, ProxyPoolManager};
 use super::types::{
     AccountThrottleConfigResponse, AddCredentialRequest, AddCredentialResponse, AssignProxyRequest,
     AssignRoundRobinResponse, AvailableModelItem, AvailableModelsResponse, BalanceResponse,
-    BatchAddProxyRequest, BatchImportEvent, CheckRateLimitRequest, CredentialStatusItem,
-    CredentialsExportResponse, CredentialsStatusResponse, EnableOverageAllResult, ExportedAccount,
-    ExportedCredentials, GitHubRateLimitInfo, ImageUpdateResponse, LoadBalancingModeResponse,
-    LogGovernanceConfigResponse, ModelSelectionMode, ModelTestRequest, ModelTestResponse,
-    PollIdcLoginResponse, ProxyCheckAllResponse, ProxyCheckResponse, ProxyPoolEntry,
-    ProxyPoolResponse, QuotaExceededResult, SelfHealConfigResponse,
-    SetAccountThrottleConfigRequest, SetLoadBalancingModeRequest, SetLogGovernanceConfigRequest,
+    BatchAddProxyRequest, BatchImportEvent, CheckRateLimitRequest, CredentialResponseTestResponse,
+    CredentialStatusItem, CredentialsExportResponse, CredentialsStatusResponse,
+    EnableOverageAllResult, ExportedAccount, ExportedCredentials, GitHubRateLimitInfo,
+    ImageUpdateResponse, LoadBalancingModeResponse, LogGovernanceConfigResponse,
+    ModelSelectionMode, ModelTestRequest, ModelTestResponse, PollIdcLoginResponse,
+    ProxyCheckAllResponse, ProxyCheckResponse, ProxyPoolEntry, ProxyPoolResponse,
+    QuotaExceededResult, RetryPolicyResponse, SelfHealConfigResponse, SetAccountThrottleConfigRequest,
+    SetLoadBalancingModeRequest, SetLogGovernanceConfigRequest, SetRetryPolicyRequest,
     SetSelfHealConfigRequest, SetUpdateConfigRequest, StartIdcLoginRequest, StartIdcLoginResponse,
     StartSocialLoginRequest, StartSocialLoginResponse, UpdateCheckInfo, UpdateConfigResponse,
     UpdateCredentialRequest, UpdateRefreshTokenRequest,
@@ -54,6 +55,9 @@ const BALANCE_CACHE_TTL_SECS: i64 = 300;
 /// Docker Hub 的 tags 接口对匿名访问有 IP 维度的限流，30 分钟 TTL 既能让用户
 /// 看到红点提醒，又能避免短时间内重复请求被限流。
 const UPDATE_CHECK_TTL_SECS: i64 = 1800;
+
+/// pin 测默认模型（与 Admin UI / 参考仓默认一致）
+const DEFAULT_RESPONSE_TEST_MODEL: &str = "claude-sonnet-4-6";
 
 /// 缓存的余额条目（含时间戳）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1006,6 +1010,39 @@ impl AdminService {
             response_text,
             credit_usage: (credit_usage > 0.0).then_some(credit_usage),
             credit_unit,
+        })
+    }
+
+    /// 使用指定凭据发送一次 hello，验证模型响应和耗时（不走负载均衡）。
+    pub async fn test_credential_response(
+        &self,
+        id: u64,
+        model: Option<String>,
+    ) -> Result<CredentialResponseTestResponse, AdminServiceError> {
+        let model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| DEFAULT_RESPONSE_TEST_MODEL.to_string());
+        // 与 /models/test 共用校验，拒绝 auto / 控制字符等
+        let model = validate_model_id(&model)?.to_string();
+
+        let provider = self.kiro_provider.as_ref().ok_or_else(|| {
+            AdminServiceError::InternalError("KiroProvider 未初始化，无法测试响应".to_string())
+        })?;
+        let result = provider
+            .test_credential_response(id, &model)
+            .await
+            .map_err(|e| self.classify_balance_error(e, id))?;
+
+        Ok(CredentialResponseTestResponse {
+            id: result.credential_id,
+            model: result.model,
+            success: result.success,
+            latency_ms: result.latency_ms,
+            http_status: result.http_status,
+            endpoint: result.endpoint,
+            response_snippet: result.response_snippet,
+            error: result.error,
         })
     }
 
@@ -2041,6 +2078,35 @@ impl AdminService {
         Ok(LoadBalancingModeResponse { mode: req.mode })
     }
 
+    /// 获取普通 429 重试策略
+    pub fn get_retry_policy(&self) -> Result<RetryPolicyResponse, AdminServiceError> {
+        let (mode, custom_policy, effective_policy) = self
+            .token_manager
+            .get_retry_policy()
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+
+        Ok(RetryPolicyResponse {
+            mode: mode.to_string(),
+            custom_policy,
+            effective_policy,
+        })
+    }
+
+    /// 更新普通 429 重试策略
+    pub fn set_retry_policy(
+        &self,
+        req: SetRetryPolicyRequest,
+    ) -> Result<RetryPolicyResponse, AdminServiceError> {
+        let mode = req.mode.parse::<RetryMode>().map_err(|e| {
+            AdminServiceError::InvalidCredential(format!("无效的 429 重试策略: {}", e))
+        })?;
+        self.token_manager
+            .set_retry_policy(mode, req.custom_policy.clone())
+            .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
+
+        self.get_retry_policy()
+    }
+
     /// 获取账号级风控故障转移配置
     pub fn get_account_throttle_config(&self) -> AccountThrottleConfigResponse {
         AccountThrottleConfigResponse {
@@ -2655,6 +2721,11 @@ impl AdminService {
         // 1. 凭据不存在
         if msg.contains("不存在") {
             return AdminServiceError::NotFound { id };
+        }
+
+        // 1b. 凭据已禁用（pin 测 / 余额等指定 id 路径）
+        if msg.contains("已禁用") {
+            return AdminServiceError::InvalidCredential(msg);
         }
 
         // 2. API Key 凭据不支持刷新：客户端请求错误，映射为 400

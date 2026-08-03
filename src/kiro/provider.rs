@@ -12,24 +12,34 @@ use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
 use crate::admin::trace_db::{TraceAttempt, TraceSink, outcome, truncate_snippet};
+use crate::anthropic::converter::map_model;
 use crate::http_client::{ProxyConfig, build_client};
 use crate::kiro::endpoint::{KiroEndpoint, RequestContext};
 use crate::kiro::error::UpstreamRateLimitError;
 use crate::kiro::machine_id;
 use crate::kiro::model::credentials::KiroCredentials;
+use crate::kiro::model::events::Event;
+use crate::kiro::model::requests::conversation::{
+    ConversationState, CurrentMessage, UserInputMessage,
+};
+use crate::kiro::model::requests::kiro::KiroRequest;
+use crate::kiro::parser::decoder::EventStreamDecoder;
 use crate::kiro::token_manager::MultiTokenManager;
-use crate::model::config::TlsBackend;
+use crate::model::config::{RetryMode, RetryPolicy, TlsBackend};
 use parking_lot::Mutex;
 
 /// 每个凭据的最大重试次数
 const MAX_RETRIES_PER_CREDENTIAL: usize = 3;
 
-/// 总重试次数硬上限（避免无限重试）
+/// 总重试次数硬上限（Failover / 默认路径）
 ///
 /// 注：上游 429 多为账号级速率配额（SERVICE_REQUEST_RATE_EXCEEDED），高峰期
 /// 多账号同时触顶时，过多重试会在账号间连环撞墙、放大限流。故上限取较小值，
 /// 配合 429 专用长退避（见 retry_delay_throttle），被限时尽早返回而非耗尽配额。
 const MAX_TOTAL_RETRIES: usize = 4;
+
+/// 非 Failover 策略的总重试硬顶（防止自定义策略无界放大）
+const MAX_POLICY_TOTAL_RETRIES: usize = 30;
 
 /// HTTP Client 缓存容量上限（不含常驻的全局代理 client）。
 /// 代理池条目较多时，避免每个不同代理都常驻一个 reqwest::Client 导致内存无界增长。
@@ -87,6 +97,56 @@ impl ClientCache {
 pub struct KiroCallResult {
     pub response: reqwest::Response,
     pub credential_id: u64,
+}
+
+/// Admin 手动 pin 测单凭据的结果（不含任何 token / secret）。
+#[derive(Debug, Clone)]
+pub struct CredentialTestResult {
+    pub credential_id: u64,
+    pub model: String,
+    pub success: bool,
+    pub latency_ms: u64,
+    pub http_status: Option<u16>,
+    pub endpoint: Option<String>,
+    pub response_snippet: Option<String>,
+    pub error: Option<String>,
+}
+
+/// 从上游响应体提取可展示摘要：优先解码 event-stream 文本，否则截断原始文本。
+fn readable_response_snippet_from_bytes(body: &[u8]) -> Option<String> {
+    let mut decoder = EventStreamDecoder::new();
+    if decoder.feed(body).is_ok() {
+        let mut text = String::new();
+        let mut errors = Vec::new();
+
+        for result in decoder.decode_iter() {
+            let Ok(frame) = result else {
+                continue;
+            };
+            match Event::from_frame(frame) {
+                Ok(Event::AssistantResponse(resp)) => text.push_str(&resp.content),
+                Ok(Event::Error {
+                    error_code,
+                    error_message,
+                }) => errors.push(format!("{}: {}", error_code, error_message)),
+                Ok(Event::Exception {
+                    exception_type,
+                    message,
+                }) => errors.push(format!("{}: {}", exception_type, message)),
+                _ => {}
+            }
+        }
+
+        if !text.trim().is_empty() {
+            return truncate_snippet(&text);
+        }
+        if !errors.is_empty() {
+            return truncate_snippet(&errors.join("\n"));
+        }
+    }
+
+    let fallback = String::from_utf8_lossy(body);
+    truncate_snippet(&fallback)
 }
 
 /// Kiro API Provider
@@ -184,6 +244,52 @@ impl KiroProvider {
             .ok_or_else(|| anyhow::anyhow!("未知端点: {}", name))
     }
 
+    /// 用指定 endpoint 构造并发送一次 API 请求，返回原始响应（不读取 body）。
+    ///
+    /// 从 `call_api_with_retry` 抽出，供主端点与 408/429/5xx 降级后的备用端点共用：
+    /// 两者除 endpoint 实现不同外，凭据 / token / machineId / 请求体来源完全一致。
+    /// 仅负责「构造 URL/body/header → execute」，成功/失败语义由调用方处理。
+    async fn execute_api_request(
+        &self,
+        endpoint: &Arc<dyn KiroEndpoint>,
+        ctx: &crate::kiro::token_manager::CallContext,
+        machine_id: &str,
+        config: &crate::model::config::Config,
+        request_body: &str,
+    ) -> anyhow::Result<reqwest::Response> {
+        let rctx = RequestContext {
+            credentials: &ctx.credentials,
+            token: &ctx.token,
+            machine_id,
+            config,
+        };
+
+        let url = endpoint.api_url(&rctx);
+        let body = endpoint.transform_api_body(request_body, &rctx);
+
+        tracing::debug!("使用端点 [{}] POST {}", endpoint.name(), url);
+        tracing::debug!("实际发送请求体: {}", body);
+
+        let base = self
+            .client_for(&ctx.credentials)?
+            .post(&url)
+            .body(body)
+            .header("content-type", endpoint.content_type())
+            .header("Connection", "close");
+        let request = endpoint.decorate_api(base, &rctx);
+
+        // 打印实际发送的请求头（RUST_LOG=debug 时输出，便于排查问题）
+        let request = request
+            .build()
+            .map_err(|e| anyhow::anyhow!("构建请求失败: {}", e))?;
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            for (k, v) in request.headers() {
+                tracing::debug!("  header {}: {}", k, v.to_str().unwrap_or("<binary>"));
+            }
+        }
+        Ok(self.client_for(&ctx.credentials)?.execute(request).await?)
+    }
+
     /// 在发起请求前，确保 Enterprise / IdC 账号的真实 profileArn 已解析并写入 `ctx`。
     ///
     /// 流式端点强制要求 profileArn；Enterprise / IdC 账号必须先把 BuilderID
@@ -272,6 +378,86 @@ impl KiroProvider {
         self.call_mcp_with_retry(request_body, group).await
     }
 
+    /// 使用指定凭据发送一次 `hello` 响应测试，不参与凭据故障转移与负载均衡。
+    ///
+    /// 返回结构化结果；网络/上游失败以 `success=false` 表达，不向外泄露 token。
+    pub async fn test_credential_response(
+        &self,
+        credential_id: u64,
+        model: &str,
+    ) -> anyhow::Result<CredentialTestResult> {
+        let mapped_model = map_model(model).unwrap_or_else(|| model.to_string());
+        let conversation_id = uuid::Uuid::new_v4().to_string();
+        let state = ConversationState::new(conversation_id.clone())
+            .with_agent_continuation_id(conversation_id)
+            .with_agent_task_type("vibe")
+            .with_chat_trigger_type("MANUAL")
+            .with_current_message(CurrentMessage::new(UserInputMessage::new(
+                "hello",
+                mapped_model.clone(),
+            )));
+        let request = KiroRequest {
+            conversation_state: state,
+            profile_arn: None,
+            additional_model_request_fields: None,
+        };
+        let request_body = serde_json::to_string(&request)?;
+
+        let mut ctx = self
+            .token_manager
+            .acquire_context_for_id(credential_id)
+            .await?;
+        self.ensure_profile_arn(&mut ctx).await?;
+
+        let config = self.token_manager.config();
+        let machine_id = machine_id::generate_from_credentials(&ctx.credentials, config);
+        let endpoint = self.endpoint_for(&ctx.credentials)?;
+        let endpoint_name = endpoint.name().to_string();
+        let started = Instant::now();
+
+        let response = match self
+            .execute_api_request(&endpoint, &ctx, &machine_id, config, &request_body)
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                return Ok(CredentialTestResult {
+                    credential_id: ctx.id,
+                    model: mapped_model,
+                    success: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    http_status: None,
+                    endpoint: Some(endpoint_name),
+                    response_snippet: None,
+                    error: Some(e.to_string()),
+                });
+            }
+        };
+
+        let status = response.status();
+        let body = response.bytes().await.unwrap_or_default();
+        let success = status.is_success();
+        if success {
+            self.token_manager
+                .report_success_for_request(ctx.id, Some(mapped_model.as_str()));
+        }
+
+        Ok(CredentialTestResult {
+            credential_id: ctx.id,
+            model: mapped_model,
+            success,
+            latency_ms: started.elapsed().as_millis() as u64,
+            http_status: Some(status.as_u16()),
+            endpoint: Some(endpoint_name),
+            response_snippet: readable_response_snippet_from_bytes(&body),
+            error: if success {
+                None
+            } else {
+                Some(format!("HTTP {}", status.as_u16()))
+            },
+        })
+    }
+
     /// 内部方法：带重试逻辑的 MCP API 调用
     async fn call_mcp_with_retry(
         &self,
@@ -279,13 +465,20 @@ impl KiroProvider {
         group: Option<&str>,
     ) -> anyhow::Result<reqwest::Response> {
         let total_credentials = self.token_manager.total_count_in_group(group).max(1);
-        let max_retries = (total_credentials * MAX_RETRIES_PER_CREDENTIAL).min(MAX_TOTAL_RETRIES);
+        let (retry_mode, retry_policy) = self.effective_retry_policy()?;
+        let max_retries = Self::max_retries(total_credentials, retry_mode, &retry_policy);
         let mut last_error: Option<anyhow::Error> = None;
         let mut force_refreshed: HashSet<u64> = HashSet::new();
+        // 仅非 Failover 且 policy 允许换号时使用；Failover 普通 429 不换号。
+        let mut request_throttled_ids: HashSet<u64> = HashSet::new();
 
         for attempt in 0..max_retries {
             // MCP 调用不涉及模型选择，但必须遵守客户端 Key 的凭据分组隔离。
-            let mut ctx = match self.token_manager.acquire_context(None, group).await {
+            let mut ctx = match self
+                .token_manager
+                .acquire_context_excluding(None, group, &request_throttled_ids)
+                .await
+            {
                 Ok(c) => c,
                 Err(e) => {
                     if is_rate_limit_error(&e) {
@@ -355,6 +548,8 @@ impl KiroProvider {
             let status = response.status();
             let rate_limit_error = (status.as_u16() == 429)
                 .then(|| UpstreamRateLimitError::from_headers(response.headers()));
+            let retry_after =
+                Self::retry_after_delay(rate_limit_error.as_ref(), &retry_policy);
 
             // 成功响应
             if status.is_success() {
@@ -424,6 +619,43 @@ impl KiroProvider {
 
             // 瞬态错误
             if matches!(status.as_u16(), 408 | 429) || status.is_server_error() {
+                // 非 Failover：可选普通 429 换号（Failover 永远不换号，保持 0.7.4）
+                if status.as_u16() == 429
+                    && retry_mode != RetryMode::Failover
+                    && retry_policy.credential_switch_on_429
+                {
+                    if let Some(rate_limit) = rate_limit_error
+                        .as_ref()
+                        .filter(|error| !error.should_retry_locally())
+                    {
+                        return Err(rate_limit.clone().into());
+                    }
+                    request_throttled_ids.insert(ctx.id);
+                    if self.token_manager.has_available_excluding(
+                        None,
+                        group,
+                        &request_throttled_ids,
+                    ) {
+                        let cooldown = retry_after.unwrap_or_else(|| {
+                            Duration::from_millis(retry_policy.rate_limit_cooldown_ms)
+                        });
+                        self.token_manager.report_rate_limited(ctx.id, cooldown);
+                        tracing::info!(
+                            "MCP 凭据 #{} 返回普通 429，按 {} 策略优先切换其它凭据",
+                            ctx.id,
+                            retry_mode
+                        );
+                        last_error = Some(anyhow::anyhow!(
+                            "MCP 请求失败（凭据 #{} 普通 429，已切换其它凭据重试）: {} {}",
+                            ctx.id,
+                            status,
+                            body
+                        ));
+                        continue;
+                    }
+                    request_throttled_ids.clear();
+                }
+
                 tracing::warn!(
                     "MCP 请求失败（上游瞬态错误，尝试 {}/{}）: {} {}",
                     attempt + 1,
@@ -440,12 +672,13 @@ impl KiroProvider {
                     Some(anyhow::anyhow!("MCP 请求失败: {} {}", status, body))
                 };
                 if attempt + 1 < max_retries {
-                    // 429 限流用更长退避；408/5xx 仍用通用快速退避
-                    let delay = if status.as_u16() == 429 {
-                        Self::retry_delay_throttle(attempt)
-                    } else {
-                        Self::retry_delay(attempt)
-                    };
+                    let delay = Self::retry_delay_for_status(
+                        status,
+                        attempt,
+                        retry_mode,
+                        &retry_policy,
+                        retry_after,
+                    );
                     sleep(delay).await;
                 }
                 continue;
@@ -471,9 +704,9 @@ impl KiroProvider {
     /// 内部方法：带重试逻辑的 API 调用
     ///
     /// 重试策略：
-    /// - 每个凭据最多重试 MAX_RETRIES_PER_CREDENTIAL 次
-    /// - 总重试次数 = min(凭据数量 × 每凭据重试次数, MAX_TOTAL_RETRIES)
-    /// - 硬上限 9 次，避免无限重试
+    /// - Failover（默认）: max_retries = min(可用账号数 × 3, 4)，普通 429 只退避不换号
+    /// - 其它 RetryMode: 按 effective policy 放大，硬顶 MAX_POLICY_TOTAL_RETRIES
+    /// - 408|429|5xx 先走同号 fallback_chain（不计 attempt），再 account_throttle / 普通退避
     async fn call_api_with_retry(
         &self,
         request_body: &str,
@@ -481,11 +714,14 @@ impl KiroProvider {
         sink: Option<&dyn TraceSink>,
         group: Option<&str>,
     ) -> anyhow::Result<KiroCallResult> {
-        // 重试预算按当前请求所属分组的账号数计算，避免小分组按全局账号数获得过多无效重试
+        // 重试预算：Failover 必须对齐 0.7.4 的 total 公式；非 Failover 也按同组账号数放大
         let total_credentials = self.token_manager.total_count_in_group(group).max(1);
-        let max_retries = (total_credentials * MAX_RETRIES_PER_CREDENTIAL).min(MAX_TOTAL_RETRIES);
+        let (retry_mode, retry_policy) = self.effective_retry_policy()?;
+        let max_retries = Self::max_retries(total_credentials, retry_mode, &retry_policy);
         let mut last_error: Option<anyhow::Error> = None;
         let mut force_refreshed: HashSet<u64> = HashSet::new();
+        // 非 Failover 模式下普通 429 换号时排除本请求已触顶的凭据
+        let mut request_throttled_ids: HashSet<u64> = HashSet::new();
         let api_type = if is_stream { "流式" } else { "非流式" };
 
         // 尝试从请求体中提取模型信息
@@ -494,7 +730,11 @@ impl KiroProvider {
         for attempt in 0..max_retries {
             let attempt_start = Instant::now();
             // 获取调用上下文（绑定 index、credentials、token）
-            let mut ctx = match self.token_manager.acquire_context(model.as_deref(), group).await {
+            let mut ctx = match self
+                .token_manager
+                .acquire_context_excluding(model.as_deref(), group, &request_throttled_ids)
+                .await
+            {
                 Ok(c) => c,
                 Err(e) => {
                     Self::emit_attempt(
@@ -533,35 +773,10 @@ impl KiroProvider {
             };
             let endpoint_name = endpoint.name();
 
-            let rctx = RequestContext {
-                credentials: &ctx.credentials,
-                token: &ctx.token,
-                machine_id: &machine_id,
-                config,
-            };
-
-            let url = endpoint.api_url(&rctx);
-            let body = endpoint.transform_api_body(request_body, &rctx);
-
-            tracing::debug!("使用端点 [{}] POST {}", endpoint.name(), url);
-            tracing::debug!("实际发送请求体: {}", body);
-
-            let base = self
-                .client_for(&ctx.credentials)?
-                .post(&url)
-                .body(body)
-                .header("content-type", endpoint.content_type())
-                .header("Connection", "close");
-            let request = endpoint.decorate_api(base, &rctx);
-
-            // 打印实际发送的请求头（RUST_LOG=debug 时输出，便于排查问题）
-            let request = request.build().map_err(|e| anyhow::anyhow!("构建请求失败: {}", e))?;
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                for (k, v) in request.headers() {
-                    tracing::debug!("  header {}: {}", k, v.to_str().unwrap_or("<binary>"));
-                }
-            }
-            let response = match self.client_for(&ctx.credentials)?.execute(request).await {
+            let response = match self
+                .execute_api_request(&endpoint, &ctx, &machine_id, config, request_body)
+                .await
+            {
                 Ok(resp) => resp,
                 Err(e) => {
                     tracing::warn!(
@@ -575,10 +790,14 @@ impl KiroProvider {
                         outcome::NETWORK_ERROR, Some(&e.to_string()), attempt_start,
                     );
                     // 网络错误通常是上游/链路瞬态问题，不应导致"禁用凭据"或"切换凭据"
-                    // （否则一段时间网络抖动会把所有凭据都误禁用，需要重启才能恢复）
-                    last_error = Some(e.into());
+                    last_error = Some(e);
                     if attempt + 1 < max_retries {
-                        sleep(Self::retry_delay(attempt)).await;
+                        let delay = if retry_mode == RetryMode::Failover {
+                            Self::retry_delay(attempt)
+                        } else {
+                            Self::retry_delay_policy(attempt, &retry_policy)
+                        };
+                        sleep(delay).await;
                     }
                     continue;
                 }
@@ -739,56 +958,6 @@ impl KiroProvider {
                 continue;
             }
 
-            // 429 + suspicious activity = 账号级临时风控
-            // 仅当前凭据被针对，故障转移到其它凭据可立即恢复（受配置开关控制）。
-            if status.as_u16() == 429
-                && self.token_manager.get_account_throttle_failover()
-                && endpoint.is_account_throttled(&body)
-            {
-                let cooldown_secs = self
-                    .token_manager
-                    .get_account_throttle_cooldown_secs()
-                    .max(1);
-                let cooldown = std::time::Duration::from_secs(cooldown_secs);
-                tracing::warn!(
-                    "API 请求失败（账号级风控，凭据 #{} 冷却 {}s 并切换，尝试 {}/{}）: {}",
-                    ctx.id,
-                    cooldown_secs,
-                    attempt + 1,
-                    max_retries,
-                    body
-                );
-
-                let remaining = self
-                    .token_manager
-                    .report_account_throttled_for_request(
-                        ctx.id,
-                        cooldown,
-                        model.as_deref(),
-                        group,
-                    );
-                Self::emit_attempt(
-                    sink, attempt, ctx.id, endpoint_name, Some(429),
-                    outcome::ACCOUNT_THROTTLED, Some(&body), attempt_start,
-                );
-                // 账号级风控通常不返回 Retry-After；此时使用本地实际冷却时间，
-                // 让下游网关在同一时段内也停止调度该虚拟账号。
-                let (rate_limit_error, must_wait_for_upstream) =
-                    account_rate_limit_with_fallback(rate_limit_error, cooldown_secs);
-
-                // 上游给出明确等待时间时必须立即交给客户端遵守，不能在同一请求中
-                // 提前换号重试。无有效 Retry-After 时仍允许按既有策略故障转移。
-                if must_wait_for_upstream {
-                    return Err(rate_limit_error.into());
-                }
-
-                if remaining == 0 {
-                    return Err(rate_limit_error.into());
-                }
-                last_error = Some(rate_limit_error.into());
-                continue;
-            }
-
             // 客户端请求格式错误（messages 数组违反协议）：根因在调用方，重试无意义
             // 上游常以 5xx 返回，必须在下方"瞬态错误重试"分支之前拦截，否则会被当作
             // 上游故障重试 max_retries 次，把一个坏请求放大成多次 503（503 风暴）。
@@ -806,9 +975,7 @@ impl KiroProvider {
                 anyhow::bail!("{} API 请求失败: {} {}", api_type, status, body);
             }
 
-            // 524 / gateway timeout：上游边缘层超时，继续在本次请求内重试通常只会
-            // 放大客户端等待时间和 Claude 端 Retrying 轮数；快速返回，让客户端下一次调用
-            // 重新建连。
+            // 524 / gateway timeout：上游边缘层超时，不进 fallback 链、不重试。
             if status.as_u16() == 524 || endpoint.is_gateway_timeout(&body) {
                 tracing::warn!(
                     "API 请求失败（上游网关超时，不重试）: {} {}",
@@ -828,19 +995,201 @@ impl KiroProvider {
                 anyhow::bail!("{} API 请求失败: {} {}", api_type, status, body);
             }
 
-            // 429/408/5xx - 瞬态上游错误：重试但不禁用或切换凭据
-            // （避免 429 high traffic / 502 high load 等瞬态错误把所有凭据锁死）
+            // 多端点降级链（换桶不换号）：ide ↔ runtime 等是相互独立的限流桶。
+            // 必须在 account_throttle / 普通瞬态之前：含 "suspicious activity" 的 429
+            // 也先用同一凭据沿链重发；链成功则不冷却当前号。
             if matches!(status.as_u16(), 408 | 429) || status.is_server_error() {
+                let account_throttled = status.as_u16() == 429
+                    && self.token_manager.get_account_throttle_failover()
+                    && endpoint.is_account_throttled(&body);
+                // 主端点这一跳先发射 trace，保证顺序在备用桶之前
+                Self::emit_attempt(
+                    sink,
+                    attempt,
+                    ctx.id,
+                    endpoint_name,
+                    Some(status.as_u16()),
+                    if account_throttled {
+                        outcome::ACCOUNT_THROTTLED
+                    } else {
+                        outcome::TRANSIENT
+                    },
+                    Some(&body),
+                    attempt_start,
+                );
+
+                for fb_name in endpoint.fallback_chain() {
+                    let Some(fb_endpoint) = self.endpoints.get(*fb_name).cloned() else {
+                        continue;
+                    };
+                    tracing::info!(
+                        "端点 [{}] 返回 {}（瞬态），凭据 #{} 降级到备用端点 [{}] 重试（换桶不换号）",
+                        endpoint_name,
+                        status.as_u16(),
+                        ctx.id,
+                        fb_name
+                    );
+                    let fb_start = Instant::now();
+                    match self
+                        .execute_api_request(
+                            &fb_endpoint,
+                            &ctx,
+                            &machine_id,
+                            config,
+                            request_body,
+                        )
+                        .await
+                    {
+                        Ok(fb_resp) if fb_resp.status().is_success() => {
+                            let fb_status = fb_resp.status();
+                            Self::emit_attempt(
+                                sink,
+                                attempt,
+                                ctx.id,
+                                fb_name,
+                                Some(fb_status.as_u16()),
+                                outcome::SUCCESS,
+                                None,
+                                fb_start,
+                            );
+                            self.token_manager
+                                .report_success_for_request(ctx.id, model.as_deref());
+                            tracing::info!(
+                                "凭据 #{} 在备用端点 [{}] 成功（主端点 [{}] 此前 {}）",
+                                ctx.id,
+                                fb_name,
+                                endpoint_name,
+                                status.as_u16()
+                            );
+                            return Ok(KiroCallResult {
+                                response: fb_resp,
+                                credential_id: ctx.id,
+                            });
+                        }
+                        Ok(fb_resp) => {
+                            let fb_status = fb_resp.status();
+                            let fb_body = fb_resp.text().await.unwrap_or_default();
+                            Self::emit_attempt(
+                                sink,
+                                attempt,
+                                ctx.id,
+                                fb_name,
+                                Some(fb_status.as_u16()),
+                                outcome::TRANSIENT,
+                                Some(&fb_body),
+                                fb_start,
+                            );
+                            tracing::warn!(
+                                "备用端点 [{}] 也失败（{}），尝试链中下一个桶",
+                                fb_name,
+                                fb_status
+                            );
+                        }
+                        Err(e) => {
+                            Self::emit_attempt(
+                                sink,
+                                attempt,
+                                ctx.id,
+                                fb_name,
+                                None,
+                                outcome::NETWORK_ERROR,
+                                Some(&e.to_string()),
+                                fb_start,
+                            );
+                            tracing::warn!(
+                                "备用端点 [{}] 请求发送失败（{}），尝试链中下一个桶",
+                                fb_name,
+                                e
+                            );
+                        }
+                    }
+                }
+
+                // 整条链失败 → 账号级风控（冷却 + 换号）
+                if account_throttled {
+                    let cooldown_secs = self
+                        .token_manager
+                        .get_account_throttle_cooldown_secs()
+                        .max(1);
+                    let cooldown = std::time::Duration::from_secs(cooldown_secs);
+                    tracing::warn!(
+                        "API 请求失败（账号级风控，凭据 #{} 冷却 {}s 并切换，尝试 {}/{}）: {}",
+                        ctx.id,
+                        cooldown_secs,
+                        attempt + 1,
+                        max_retries,
+                        body
+                    );
+
+                    let remaining = self.token_manager.report_account_throttled_for_request(
+                        ctx.id,
+                        cooldown,
+                        model.as_deref(),
+                        group,
+                    );
+                    let (rate_limit_error, must_wait_for_upstream) =
+                        account_rate_limit_with_fallback(rate_limit_error, cooldown_secs);
+
+                    if must_wait_for_upstream {
+                        return Err(rate_limit_error.into());
+                    }
+                    if remaining == 0 {
+                        return Err(rate_limit_error.into());
+                    }
+                    last_error = Some(rate_limit_error.into());
+                    continue;
+                }
+
+                // 普通 429：非 Failover 且 policy 允许时可换号；Failover 保持 0.7.4 不换号
+                let retry_after =
+                    Self::retry_after_delay(rate_limit_error.as_ref(), &retry_policy);
+                if status.as_u16() == 429
+                    && rate_limit_error
+                        .as_ref()
+                        .is_some_and(|error| !error.should_retry_locally())
+                {
+                    return Err(rate_limit_error.expect("429 rate limit error").into());
+                }
+
+                // Failover 默认忽略 preset 的 credential_switch_on_429，保持不换号
+                let switch_on_ordinary_429 =
+                    retry_mode != RetryMode::Failover && retry_policy.credential_switch_on_429;
+                if status.as_u16() == 429 && switch_on_ordinary_429 {
+                    request_throttled_ids.insert(ctx.id);
+                    if self.token_manager.has_available_excluding(
+                        model.as_deref(),
+                        group,
+                        &request_throttled_ids,
+                    ) {
+                        let cooldown = retry_after.unwrap_or_else(|| {
+                            Duration::from_millis(retry_policy.rate_limit_cooldown_ms)
+                        });
+                        if cooldown > Duration::ZERO {
+                            self.token_manager.report_rate_limited(ctx.id, cooldown);
+                        }
+                        last_error = Some(anyhow::anyhow!(
+                            "{} API 请求失败（凭据 #{} 429，备用端点也失败，已切换其它凭据重试）: {} {}",
+                            api_type,
+                            ctx.id,
+                            status,
+                            body
+                        ));
+                        tracing::info!(
+                            "凭据 #{} 主/备用端点均返回普通 429，按 {} 策略切换其它凭据",
+                            ctx.id,
+                            retry_mode
+                        );
+                        continue;
+                    }
+                    request_throttled_ids.clear();
+                }
+
                 tracing::warn!(
                     "API 请求失败（上游瞬态错误，尝试 {}/{}）: {} {}",
                     attempt + 1,
                     max_retries,
                     status,
                     body
-                );
-                Self::emit_attempt(
-                    sink, attempt, ctx.id, endpoint_name, Some(status.as_u16()),
-                    outcome::TRANSIENT, Some(&body), attempt_start,
                 );
                 last_error = if let Some(rate_limit) = rate_limit_error {
                     if !rate_limit.should_retry_locally() {
@@ -856,12 +1205,13 @@ impl KiroProvider {
                     ))
                 };
                 if attempt + 1 < max_retries {
-                    // 429 限流用更长退避给账号配额恢复时间；408/5xx 仍用通用快速退避
-                    let delay = if status.as_u16() == 429 {
-                        Self::retry_delay_throttle(attempt)
-                    } else {
-                        Self::retry_delay(attempt)
-                    };
+                    let delay = Self::retry_delay_for_status(
+                        status,
+                        attempt,
+                        retry_mode,
+                        &retry_policy,
+                        retry_after,
+                    );
                     sleep(delay).await;
                 }
                 continue;
@@ -949,12 +1299,55 @@ impl KiroProvider {
             .map(|s| s.to_string())
     }
 
+    fn effective_retry_policy(&self) -> anyhow::Result<(RetryMode, RetryPolicy)> {
+        let (mode, _, effective) = self.token_manager.get_retry_policy()?;
+        Ok((mode, effective))
+    }
+
+    fn max_retries(total_credentials: usize, mode: RetryMode, policy: &RetryPolicy) -> usize {
+        if mode == RetryMode::Failover {
+            (total_credentials.max(1) * MAX_RETRIES_PER_CREDENTIAL).min(MAX_TOTAL_RETRIES)
+        } else {
+            (total_credentials.max(1) * policy.max_request_retries).min(MAX_POLICY_TOTAL_RETRIES)
+        }
+    }
+
+    /// 从类型化 429 错误解析 Retry-After（仅 non-Failover 且 policy 开启时使用）。
+    fn retry_after_delay(
+        rate_limit: Option<&UpstreamRateLimitError>,
+        policy: &RetryPolicy,
+    ) -> Option<Duration> {
+        if !policy.respect_retry_after {
+            return None;
+        }
+        let value = rate_limit?.retry_after()?.trim();
+        if let Ok(seconds) = value.parse::<u64>() {
+            return Some(Duration::from_secs(seconds));
+        }
+        if let Ok(date) = httpdate::parse_http_date(value) {
+            if let Ok(duration) = date.duration_since(std::time::SystemTime::now()) {
+                return Some(duration);
+            }
+        }
+        None
+    }
+
     fn retry_delay(attempt: usize) -> Duration {
         // 指数退避 + 少量抖动，避免上游抖动时放大故障
         const BASE_MS: u64 = 200;
         const MAX_MS: u64 = 2_000;
         let exp = BASE_MS.saturating_mul(2u64.saturating_pow(attempt.min(6) as u32));
         let backoff = exp.min(MAX_MS);
+        let jitter_max = (backoff / 4).max(1);
+        let jitter = fastrand::u64(0..=jitter_max);
+        Duration::from_millis(backoff.saturating_add(jitter))
+    }
+
+    fn retry_delay_policy(attempt: usize, policy: &RetryPolicy) -> Duration {
+        let exp = policy
+            .base_backoff_ms
+            .saturating_mul(2u64.saturating_pow(attempt.min(6) as u32));
+        let backoff = exp.min(policy.max_backoff_ms);
         let jitter_max = (backoff / 4).max(1);
         let jitter = fastrand::u64(0..=jitter_max);
         Duration::from_millis(backoff.saturating_add(jitter))
@@ -973,6 +1366,26 @@ impl KiroProvider {
         let jitter_max = (backoff / 4).max(1);
         let jitter = fastrand::u64(0..=jitter_max);
         Duration::from_millis(backoff.saturating_add(jitter))
+    }
+
+    fn retry_delay_for_status(
+        status: reqwest::StatusCode,
+        attempt: usize,
+        mode: RetryMode,
+        policy: &RetryPolicy,
+        retry_after: Option<Duration>,
+    ) -> Duration {
+        if mode == RetryMode::Failover {
+            if status.as_u16() == 429 {
+                Self::retry_delay_throttle(attempt)
+            } else {
+                Self::retry_delay(attempt)
+            }
+        } else if status.as_u16() == 429 {
+            retry_after.unwrap_or_else(|| Self::retry_delay_policy(attempt, policy))
+        } else {
+            Self::retry_delay_policy(attempt, policy)
+        }
     }
 
     /// 返回是否刷新成功；类型化刷新 429 原样传播，其他刷新失败交回调用方按认证失败处理。
@@ -1091,5 +1504,47 @@ mod rate_limit_tests {
     fn current_acquire_rate_limit_is_detected_before_outer_retry() {
         let error = anyhow::Error::new(UpstreamRateLimitError::new(Some("30".to_string())));
         assert!(is_rate_limit_error(&error));
+    }
+
+    #[test]
+    fn failover_max_retries_matches_baseline_formula() {
+        // 0.7.4: (n * 3).min(4)
+        assert_eq!(
+            KiroProvider::max_retries(1, RetryMode::Failover, &RetryPolicy::preset(RetryMode::Failover)),
+            3
+        );
+        assert_eq!(
+            KiroProvider::max_retries(2, RetryMode::Failover, &RetryPolicy::preset(RetryMode::Failover)),
+            4
+        );
+        assert_eq!(
+            KiroProvider::max_retries(10, RetryMode::Failover, &RetryPolicy::preset(RetryMode::Failover)),
+            4
+        );
+    }
+
+    #[test]
+    fn non_failover_max_retries_respects_policy_hard_cap() {
+        let turbo = RetryPolicy::preset(RetryMode::Turbo);
+        // 10 * 12 = 120 → 硬顶 30
+        assert_eq!(KiroProvider::max_retries(10, RetryMode::Turbo, &turbo), 30);
+        // 1 * 12 = 12
+        assert_eq!(KiroProvider::max_retries(1, RetryMode::Turbo, &turbo), 12);
+
+        let polite = RetryPolicy::preset(RetryMode::Polite);
+        assert_eq!(KiroProvider::max_retries(2, RetryMode::Polite, &polite), 8);
+    }
+
+    #[test]
+    fn readable_response_snippet_falls_back_to_plain_text() {
+        assert_eq!(
+            readable_response_snippet_from_bytes(b"{\"message\":\"bad request\"}").as_deref(),
+            Some("{\"message\":\"bad request\"}")
+        );
+    }
+
+    #[test]
+    fn readable_response_snippet_empty_body() {
+        assert_eq!(readable_response_snippet_from_bytes(b"   "), None);
     }
 }

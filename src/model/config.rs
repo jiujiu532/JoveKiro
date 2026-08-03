@@ -30,6 +30,162 @@ pub enum ToolCompatibilityMode {
     Raw,
 }
 
+/// 普通 429 / 瞬态错误的重试模式。
+///
+/// - `Failover`（默认）：完全对齐 0.7.4 硬编码路径——`max_retries=(n*3).min(4)`，
+///   普通 429 只退避不换号（账号级 suspicious activity 仍走 account_throttle）。
+/// - 其它模式：按 [`RetryPolicy`] 放大预算，并受 `MAX_POLICY_TOTAL_RETRIES` 硬顶约束。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RetryMode {
+    #[default]
+    Failover,
+    Turbo,
+    Fast,
+    Balanced,
+    Steady,
+    Polite,
+    Custom,
+}
+
+impl std::fmt::Display for RetryMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = match self {
+            Self::Failover => "failover",
+            Self::Turbo => "turbo",
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Steady => "steady",
+            Self::Polite => "polite",
+            Self::Custom => "custom",
+        };
+        f.write_str(value)
+    }
+}
+
+impl std::str::FromStr for RetryMode {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "failover" | "current" | "default" => Ok(Self::Failover),
+            "turbo" => Ok(Self::Turbo),
+            "fast" => Ok(Self::Fast),
+            "balanced" => Ok(Self::Balanced),
+            "steady" => Ok(Self::Steady),
+            "polite" => Ok(Self::Polite),
+            "custom" => Ok(Self::Custom),
+            _ => anyhow::bail!("无效的重试模式: {}", value),
+        }
+    }
+}
+
+/// 普通 429 的可配置重试策略（非 Failover 模式生效）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryPolicy {
+    /// 普通 429 后的跨请求冷却时间；0 表示不进入跨请求冷却。
+    pub rate_limit_cooldown_ms: u64,
+    /// 每个凭据的请求重试预算。非默认策略会按账号数放大，并受全局上限保护。
+    pub max_request_retries: usize,
+    /// 指数退避基础时长。
+    pub base_backoff_ms: u64,
+    /// 指数退避最大时长。
+    pub max_backoff_ms: u64,
+    /// 普通 429 后是否优先切换其它凭据。
+    ///
+    /// 注意：默认 Failover 模式**不读**此字段，始终保持 0.7.4「普通 429 不换号」语义。
+    pub credential_switch_on_429: bool,
+    /// 是否尊重上游 Retry-After 头。
+    pub respect_retry_after: bool,
+}
+
+impl RetryPolicy {
+    pub fn preset(mode: RetryMode) -> Self {
+        match mode {
+            RetryMode::Failover => Self {
+                rate_limit_cooldown_ms: 0,
+                max_request_retries: 3,
+                base_backoff_ms: 1_000,
+                max_backoff_ms: 8_000,
+                // 预设字面值与参考仓一致；实际 Failover 路径忽略该开关，保持 0.7.4 不换号。
+                credential_switch_on_429: true,
+                respect_retry_after: false,
+            },
+            RetryMode::Turbo => Self {
+                rate_limit_cooldown_ms: 1_000,
+                max_request_retries: 12,
+                base_backoff_ms: 100,
+                max_backoff_ms: 1_000,
+                credential_switch_on_429: true,
+                respect_retry_after: false,
+            },
+            RetryMode::Fast => Self {
+                rate_limit_cooldown_ms: 3_000,
+                max_request_retries: 9,
+                base_backoff_ms: 200,
+                max_backoff_ms: 2_000,
+                credential_switch_on_429: true,
+                respect_retry_after: false,
+            },
+            RetryMode::Balanced => Self {
+                rate_limit_cooldown_ms: 10_000,
+                max_request_retries: 9,
+                base_backoff_ms: 500,
+                max_backoff_ms: 5_000,
+                credential_switch_on_429: true,
+                respect_retry_after: false,
+            },
+            RetryMode::Steady => Self {
+                rate_limit_cooldown_ms: 30_000,
+                max_request_retries: 6,
+                base_backoff_ms: 1_000,
+                max_backoff_ms: 10_000,
+                credential_switch_on_429: true,
+                respect_retry_after: true,
+            },
+            RetryMode::Polite => Self {
+                rate_limit_cooldown_ms: 60_000,
+                max_request_retries: 4,
+                base_backoff_ms: 2_000,
+                max_backoff_ms: 30_000,
+                credential_switch_on_429: false,
+                respect_retry_after: true,
+            },
+            RetryMode::Custom => Self::preset(RetryMode::Fast),
+        }
+    }
+
+    pub fn effective(mode: RetryMode, custom: Option<&RetryPolicy>) -> anyhow::Result<Self> {
+        let policy = if mode == RetryMode::Custom {
+            custom
+                .cloned()
+                .unwrap_or_else(|| Self::preset(RetryMode::Fast))
+        } else {
+            Self::preset(mode)
+        };
+
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.rate_limit_cooldown_ms > 120_000 {
+            anyhow::bail!("rateLimitCooldownMs 必须在 0..=120000 之间");
+        }
+        if !(1..=30).contains(&self.max_request_retries) {
+            anyhow::bail!("maxRequestRetries 必须在 1..=30 之间");
+        }
+        if !(50..=30_000).contains(&self.base_backoff_ms) {
+            anyhow::bail!("baseBackoffMs 必须在 50..=30000 之间");
+        }
+        if self.max_backoff_ms < self.base_backoff_ms || self.max_backoff_ms > 120_000 {
+            anyhow::bail!("maxBackoffMs 必须在 baseBackoffMs..=120000 之间");
+        }
+        Ok(())
+    }
+}
+
 /// 自定义模型定义。
 ///
 /// 用户在 `config.json` 的 `customModels` 数组里声明客户端模型别名到 Kiro 后端
@@ -165,6 +321,15 @@ pub struct Config {
     /// 负载均衡模式（"priority" 或 "balanced"）
     #[serde(default = "default_load_balancing_mode")]
     pub load_balancing_mode: String,
+
+    /// 普通 429 / 瞬态错误重试模式（默认 failover = 0.7.4 保守路径）。
+    #[serde(default = "default_retry_mode")]
+    pub retry_mode: RetryMode,
+
+    /// `retry_mode = custom` 时使用的普通 429 自定义策略。
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_policy: Option<RetryPolicy>,
 
     /// 账号级 429 风控触发时是否对当前凭据进入冷却并故障转移（默认 true）。
     ///
@@ -302,6 +467,10 @@ fn default_load_balancing_mode() -> String {
     "priority".to_string()
 }
 
+fn default_retry_mode() -> RetryMode {
+    RetryMode::Failover
+}
+
 fn default_account_throttle_failover() -> bool {
     true
 }
@@ -385,6 +554,8 @@ impl Default for Config {
             update_auto_apply: false,
             update_auto_apply_time: default_update_auto_apply_time(),
             load_balancing_mode: default_load_balancing_mode(),
+            retry_mode: default_retry_mode(),
+            retry_policy: None,
             account_throttle_failover: default_account_throttle_failover(),
             account_throttle_cooldown_secs: default_account_throttle_cooldown_secs(),
             suspended_detection_enabled: default_suspended_detection_enabled(),
@@ -513,5 +684,63 @@ mod tests {
         assert!(!config.self_heal_enabled);
         assert_eq!(config.self_heal_min_interval_secs, 60);
         assert_eq!(config.self_heal_max_consecutive_rounds, 0);
+    }
+
+    #[test]
+    fn retry_policy_defaults_for_existing_configs() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.retry_mode, super::RetryMode::Failover);
+        assert!(config.retry_policy.is_none());
+        assert_eq!(Config::default().retry_mode, super::RetryMode::Failover);
+        assert!(Config::default().retry_policy.is_none());
+    }
+
+    #[test]
+    fn retry_policy_presets_and_validation() {
+        use super::{RetryMode, RetryPolicy};
+
+        let failover = RetryPolicy::preset(RetryMode::Failover);
+        assert_eq!(failover.rate_limit_cooldown_ms, 0);
+        assert_eq!(failover.max_request_retries, 3);
+        assert!(failover.credential_switch_on_429);
+
+        let turbo = RetryPolicy::preset(RetryMode::Turbo);
+        assert_eq!(turbo.rate_limit_cooldown_ms, 1_000);
+        assert_eq!(turbo.max_request_retries, 12);
+
+        let polite = RetryPolicy::preset(RetryMode::Polite);
+        assert!(!polite.credential_switch_on_429);
+        assert!(polite.respect_retry_after);
+
+        let custom = RetryPolicy {
+            rate_limit_cooldown_ms: 500,
+            max_request_retries: 2,
+            base_backoff_ms: 100,
+            max_backoff_ms: 1_000,
+            credential_switch_on_429: true,
+            respect_retry_after: true,
+        };
+        assert_eq!(
+            RetryPolicy::effective(RetryMode::Custom, Some(&custom)).unwrap(),
+            custom
+        );
+
+        let invalid = RetryPolicy {
+            max_request_retries: 31,
+            ..RetryPolicy::preset(RetryMode::Fast)
+        };
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn retry_mode_parses_aliases() {
+        use super::RetryMode;
+        use std::str::FromStr;
+
+        assert_eq!(RetryMode::from_str("failover").unwrap(), RetryMode::Failover);
+        assert_eq!(RetryMode::from_str("current").unwrap(), RetryMode::Failover);
+        assert_eq!(RetryMode::from_str("default").unwrap(), RetryMode::Failover);
+        assert_eq!(RetryMode::from_str("turbo").unwrap(), RetryMode::Turbo);
+        assert!(RetryMode::from_str("nope").is_err());
     }
 }

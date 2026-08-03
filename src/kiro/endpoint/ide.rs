@@ -61,6 +61,13 @@ impl KiroEndpoint for IdeEndpoint {
         IDE_ENDPOINT_NAME
     }
 
+    /// ide 走 `q.amazonaws.com`（IDE 协议）。429/5xx 时先降级到 `runtime.kiro.dev`
+    ///（独立域名、独立限流桶）。本阶段仅 ide↔runtime 互备，不开放 codewhisperer/amazonq。
+    fn fallback_chain(&self) -> &'static [&'static str] {
+        use crate::kiro::endpoint::runtime::RUNTIME_ENDPOINT_NAME;
+        &[RUNTIME_ENDPOINT_NAME]
+    }
+
     fn api_url(&self, ctx: &RequestContext<'_>) -> String {
         format!(
             "https://q.{}.amazonaws.com/generateAssistantResponse",
@@ -113,7 +120,7 @@ impl KiroEndpoint for IdeEndpoint {
 }
 
 /// 将 profile_arn 注入到请求体 JSON 根对象
-fn inject_profile_arn(request_body: &str, profile_arn: Option<&str>) -> String {
+pub(crate) fn inject_profile_arn(request_body: &str, profile_arn: Option<&str>) -> String {
     if let Some(arn) = profile_arn {
         if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(request_body) {
             json["profileArn"] = serde_json::Value::String(arn.to_string());

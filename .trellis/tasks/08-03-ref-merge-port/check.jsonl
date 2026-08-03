@@ -1,0 +1,9 @@
+{"file": ".trellis/spec/backend/credential-scheduling.md", "reason": "检查 self-heal/throttle 是否被 fallback 破坏"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "重试硬顶与错误分类一致性"}
+{"file": ".trellis/spec/backend/anthropic-layer.md", "reason": "模型映射与 passthrough 不回归"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "测试与改动质量门"}
+{"file": ".trellis/tasks/08-03-ref-merge-port/prd.md", "reason": "对照验收标准"}
+{"file": ".trellis/tasks/08-03-ref-merge-port/design.md", "reason": "对照控制流不变量"}
+{"file": ".trellis/tasks/08-03-ref-merge-port/implement.md", "reason": "对照阶段 checklist 与风险文件"}
+{"file": ".trellis/tasks/08-03-ref-merge-port/research/provider-control-flow.md", "reason": "对照合并控制流"}
+{"file": ".trellis/tasks/08-03-ref-merge-port/research/endpoint-fallback-chain.md", "reason": "对照降级链与协议隔离"}

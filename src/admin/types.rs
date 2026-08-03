@@ -406,6 +406,35 @@ pub struct ModelTestResponse {
     pub credit_unit: Option<String>,
 }
 
+// ============ 凭据 pin 响应测试 ============
+
+/// 凭据响应测试请求
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialResponseTestRequest {
+    /// 要测试的模型；缺省为 claude-sonnet-4-6
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// 凭据响应测试结果（脱敏，不含 token）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialResponseTestResponse {
+    pub id: u64,
+    pub model: String,
+    pub success: bool,
+    pub latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_snippet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 // ============ 一键超额 ============
 
 /// 一键超额禁用结果
@@ -540,6 +569,32 @@ pub struct SetLogGovernanceConfigRequest {
     /// 用量日志保留天数，1..=365
     #[serde(default)]
     pub usage_log_retention_days: Option<u32>,
+}
+
+// ============ 普通 429 重试策略 ============
+
+/// 普通 429 重试策略响应
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryPolicyResponse {
+    /// 当前模式（"failover" / "turbo" / "fast" / "balanced" / "steady" / "polite" / "custom"）
+    pub mode: String,
+    /// 自定义策略，仅 custom 模式使用
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_policy: Option<crate::model::config::RetryPolicy>,
+    /// 当前实际生效策略
+    pub effective_policy: crate::model::config::RetryPolicy,
+}
+
+/// 更新普通 429 重试策略
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetRetryPolicyRequest {
+    /// 目标模式
+    pub mode: String,
+    /// custom 模式的策略；非 custom 可传 null/省略
+    #[serde(default)]
+    pub custom_policy: Option<crate::model::config::RetryPolicy>,
 }
 
 // ============ 代理池 ============

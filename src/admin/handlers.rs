@@ -22,13 +22,12 @@ use super::{
         AddCredentialRequest, AddProxyRequest, AssignProxyRequest, AssignRoundRobinRequest,
         BatchAddProxyRequest, BatchImportEvent, BatchImportRequest, BatchImportSummary,
         ClientKeyItem, ClientKeysResponse, CompleteSocialLoginRequest, CreateClientKeyRequest,
-        CreateClientKeyResponse, GlobalProxyResponse, ModelTestRequest,
-        SetAccountThrottleConfigRequest, SetDisabledRequest, SetGlobalProxyRequest,
-        SetLoadBalancingModeRequest, SetLogGovernanceConfigRequest, SetPriorityRequest,
-        SetSelfHealConfigRequest,
-        SetUpdateConfigRequest, StartIdcLoginRequest, StartSocialLoginRequest, SuccessResponse,
-        UpdateAdminKeyRequest, UpdateClientKeyRequest, UpdateCredentialRequest,
-        UpdateRefreshTokenRequest,
+        CreateClientKeyResponse, CredentialResponseTestRequest, GlobalProxyResponse,
+        ModelTestRequest, SetAccountThrottleConfigRequest, SetDisabledRequest,
+        SetGlobalProxyRequest, SetLoadBalancingModeRequest, SetLogGovernanceConfigRequest,
+        SetPriorityRequest, SetRetryPolicyRequest, SetSelfHealConfigRequest, SetUpdateConfigRequest,
+        StartIdcLoginRequest, StartSocialLoginRequest, SuccessResponse, UpdateAdminKeyRequest,
+        UpdateClientKeyRequest, UpdateCredentialRequest, UpdateRefreshTokenRequest,
     },
     usage_stats::{Range, StatsGranularity, StatsQueryWindow},
 };
@@ -151,6 +150,23 @@ pub async fn get_credential_models(
     Path(id): Path<u64>,
 ) -> impl IntoResponse {
     match state.service.get_available_models(id).await {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => e.into_http_response(),
+    }
+}
+
+/// POST /api/admin/credentials/:id/test
+/// 使用指定凭据发送一次 hello，验证响应是否正常（pin 测，不参与负载均衡）。
+pub async fn test_credential_response(
+    State(state): State<AdminState>,
+    Path(id): Path<u64>,
+    Json(payload): Json<CredentialResponseTestRequest>,
+) -> impl IntoResponse {
+    match state
+        .service
+        .test_credential_response(id, payload.model)
+        .await
+    {
         Ok(response) => Json(response).into_response(),
         Err(e) => e.into_http_response(),
     }
@@ -541,6 +557,27 @@ pub async fn set_load_balancing_mode(
     Json(payload): Json<SetLoadBalancingModeRequest>,
 ) -> impl IntoResponse {
     match state.service.set_load_balancing_mode(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// GET /api/admin/config/retry-policy
+/// 获取普通 429 重试策略
+pub async fn get_retry_policy(State(state): State<AdminState>) -> impl IntoResponse {
+    match state.service.get_retry_policy() {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// PUT /api/admin/config/retry-policy
+/// 更新普通 429 重试策略
+pub async fn set_retry_policy(
+    State(state): State<AdminState>,
+    Json(payload): Json<SetRetryPolicyRequest>,
+) -> impl IntoResponse {
+    match state.service.set_retry_policy(payload) {
         Ok(response) => Json(response).into_response(),
         Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
     }
@@ -1402,6 +1439,14 @@ pub async fn list_traces(
         })
         .collect();
     Json(serde_json::json!({ "records": enriched, "total": total }))
+}
+
+/// DELETE /api/admin/traces
+/// 清空全部请求链路记录（traces + attempts）。返回删除条数。
+pub async fn clear_traces(State(state): State<AdminState>) -> impl IntoResponse {
+    let cleared = state.trace_store.clear_all();
+    tracing::info!("Admin 清空 traces: cleared={}", cleared);
+    Json(serde_json::json!({ "cleared": cleared }))
 }
 
 /// GET /api/admin/traces/failure-stats

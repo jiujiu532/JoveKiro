@@ -13,9 +13,11 @@ use crate::model::config::Config;
 
 pub mod cli;
 pub mod ide;
+pub mod runtime;
 
 pub use cli::CliEndpoint;
 pub use ide::IdeEndpoint;
+pub use runtime::RuntimeEndpoint;
 
 /// Kiro 端点
 ///
@@ -23,6 +25,23 @@ pub use ide::IdeEndpoint;
 pub trait KiroEndpoint: Send + Sync {
     /// 端点名称（对应 credentials.endpoint / config.defaultEndpoint 的取值）
     fn name(&self) -> &'static str;
+
+    /// 408/429/5xx 时按顺序降级的备用端点链（每个都是一个**独立的限流桶**）。
+    ///
+    /// 单张凭据在主端点触发可换桶瞬态错误时，会沿本链依次尝试每个备用桶
+    /// （换桶不换号），命中第一个 2xx 即返回；整条链都失败才落回账号级 throttle /
+    /// 普通退避重试。
+    ///
+    /// 实测 `q.amazonaws.com` 与 `runtime.kiro.dev` 是相互独立的限流桶
+    /// （一个 429 时另一个仍可 200）。
+    ///
+    /// **链内所有端点必须与主端点同协议**（同 origin / UA / 请求体加工），否则会在
+    /// 降级时悄悄改变凭据身份。IDE 协议链只含 IDE 协议端点，CLI 协议链只含 CLI 协议端点。
+    ///
+    /// 返回空切片表示该端点无备用桶，可换桶错误时直接走原有重试逻辑。
+    fn fallback_chain(&self) -> &'static [&'static str] {
+        &[]
+    }
 
     /// API 请求的 Content-Type（默认 application/json）
     fn content_type(&self) -> &'static str {
@@ -234,6 +253,27 @@ pub fn default_is_client_validation_error(body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kiro::endpoint::cli::CliEndpoint;
+    use crate::kiro::endpoint::ide::IdeEndpoint;
+    use crate::kiro::endpoint::runtime::RuntimeEndpoint;
+
+    #[test]
+    fn test_default_fallback_chain_is_empty_for_cli() {
+        // CLI 本阶段不开放 runtime_cli，链必须为空，避免误降级到 IDE 协议
+        assert!(CliEndpoint::new().fallback_chain().is_empty());
+    }
+
+    #[test]
+    fn test_ide_runtime_fallback_chain_is_mutual_and_same_protocol() {
+        assert_eq!(
+            IdeEndpoint::new().fallback_chain(),
+            &[crate::kiro::endpoint::runtime::RUNTIME_ENDPOINT_NAME]
+        );
+        assert_eq!(
+            RuntimeEndpoint::new().fallback_chain(),
+            &[crate::kiro::endpoint::ide::IDE_ENDPOINT_NAME]
+        );
+    }
 
     #[test]
     fn test_default_monthly_request_limit_detects_reason() {

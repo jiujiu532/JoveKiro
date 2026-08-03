@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as TokioMutex, Semaphore};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,7 +29,7 @@ use crate::kiro::model::token_refresh::{
     RefreshResponse,
 };
 use crate::kiro::model::usage_limits::UsageLimitsResponse;
-use crate::model::config::Config;
+use crate::model::config::{Config, RetryMode, RetryPolicy};
 
 /// 检查 Token 是否在指定时间内过期
 pub(crate) fn is_token_expiring_within(
@@ -898,6 +898,9 @@ struct CredentialEntry {
     /// `Some(t)` 且 `t > now()` 时视为不可用；`t <= now()` 时自动恢复。
     /// 不持久化，进程重启后清空。
     throttled_until: Option<Instant>,
+    /// 普通 429 策略冷却到期时间（非 Failover 模式可选换号时使用）。
+    /// 不禁用凭据，仅在冷却期内跳过调度；不持久化。
+    rate_limited_until: Option<Instant>,
     /// 当前凭据连续执行自愈的轮数。同一凭据成功后清零。
     self_heal_consecutive_rounds: u32,
     /// 当前凭据累计被自愈恢复的次数。
@@ -917,6 +920,7 @@ impl CredentialEntry {
         self.disabled = false;
         self.disabled_reason = None;
         self.throttled_until = None;
+        self.rate_limited_until = None;
         self.clear_self_heal_streak();
     }
 }
@@ -1062,6 +1066,9 @@ pub struct CredentialEntrySnapshot {
     /// 临时冷却剩余秒数（账号级 429 风控）；冷却中且 `> 0` 才返回
     #[serde(skip_serializing_if = "Option::is_none")]
     pub throttled_remaining_secs: Option<u64>,
+    /// 普通 429 策略冷却剩余毫秒；冷却中且 `> 0` 才返回
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limited_remaining_ms: Option<u64>,
     /// 端点名称（未显式配置时返回 None，由 Admin 层回退到默认值）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
@@ -1138,6 +1145,10 @@ pub struct MultiTokenManager {
     is_multiple_format: AtomicBool,
     /// 负载均衡模式（运行时可修改）
     load_balancing_mode: Mutex<String>,
+    /// 普通 429 重试模式（运行时可修改）
+    retry_mode: Mutex<RetryMode>,
+    /// custom 模式下的自定义策略（运行时可修改）
+    retry_policy: Mutex<Option<RetryPolicy>>,
     /// 账号级 429 风控故障转移开关（运行时可修改）
     account_throttle_failover: AtomicBool,
     /// 账号级风控冷却时长（秒，运行时可修改）
@@ -1168,6 +1179,8 @@ pub struct MultiTokenManager {
 
 /// 每个凭据最大 API 调用失败次数
 const MAX_FAILURES_PER_CREDENTIAL: u32 = 3;
+/// acquire 预算硬顶：避免大量凭据时 token 刷新往返把首字延迟拉长
+const MAX_ACQUIRE_ATTEMPTS: usize = 6;
 /// 统计数据持久化防抖间隔
 const STATS_SAVE_DEBOUNCE: StdDuration = StdDuration::from_secs(30);
 
@@ -1309,6 +1322,7 @@ impl MultiTokenManager {
                     success_count: 0,
                     last_used_at: None,
                     throttled_until: None,
+                    rate_limited_until: None,
                     self_heal_consecutive_rounds: cred.self_heal_consecutive_rounds,
                     self_heal_total_count: cred.self_heal_total_count,
                     last_self_heal_at,
@@ -1358,6 +1372,8 @@ impl MultiTokenManager {
             .unwrap_or(0);
 
         let load_balancing_mode = config.load_balancing_mode.clone();
+        let retry_mode = config.retry_mode;
+        let retry_policy = config.retry_policy.clone();
         let throttle_failover = config.account_throttle_failover;
         let throttle_cooldown_secs = config.account_throttle_cooldown_secs;
         let suspended_detection_enabled = config.suspended_detection_enabled;
@@ -1377,6 +1393,8 @@ impl MultiTokenManager {
             runtime_config_update_lock: Mutex::new(()),
             is_multiple_format: AtomicBool::new(is_multiple_format),
             load_balancing_mode: Mutex::new(load_balancing_mode),
+            retry_mode: Mutex::new(retry_mode),
+            retry_policy: Mutex::new(retry_policy),
             account_throttle_failover: AtomicBool::new(throttle_failover),
             account_throttle_cooldown_secs: AtomicU64::new(throttle_cooldown_secs),
             suspended_detection_enabled: AtomicBool::new(suspended_detection_enabled),
@@ -1605,6 +1623,10 @@ impl MultiTokenManager {
                         .throttled_until
                         .map(|until| until > now)
                         .unwrap_or(false)
+                    && !entry
+                        .rate_limited_until
+                        .map(|until| until > now)
+                        .unwrap_or(false)
                     && group_matches(&entry.credentials.groups, group)
             })
             .map(|entry| entry.id)
@@ -1678,14 +1700,27 @@ impl MultiTokenManager {
             .count()
     }
 
-    /// 获取可用凭据数量
-    pub fn available_count(&self) -> usize {
+    /// 获取指定分组内当前可用凭据数（排除 disabled / throttled / rate_limited）。
+    ///
+    /// 用作 acquire 预算基数：`total_count_in_group` 会把不可用凭据算进去，导致
+    /// 删除/禁用后预算仍按历史峰值膨胀。group=None 时等价于 `available_count`。
+    pub fn available_count_in_group(&self, group: Option<&str>) -> usize {
         let now = Instant::now();
         self.entries
             .lock()
             .iter()
-            .filter(|e| !e.disabled && !e.throttled_until.map(|t| t > now).unwrap_or(false))
+            .filter(|e| {
+                !e.disabled
+                    && !e.throttled_until.map(|t| t > now).unwrap_or(false)
+                    && !e.rate_limited_until.map(|t| t > now).unwrap_or(false)
+                    && group_matches(&e.credentials.groups, group)
+            })
             .count()
+    }
+
+    /// 获取可用凭据数量
+    pub fn available_count(&self) -> usize {
+        self.available_count_in_group(None)
     }
 
     fn entry_available_for_request(
@@ -1698,6 +1733,10 @@ impl MultiTokenManager {
         !entry.disabled
             && !entry
                 .throttled_until
+                .map(|until| until > now)
+                .unwrap_or(false)
+            && !entry
+                .rate_limited_until
                 .map(|until| until > now)
                 .unwrap_or(false)
             && credential_matches_request(&entry.credentials, model, group)
@@ -1714,6 +1753,20 @@ impl MultiTokenManager {
         entries
             .iter()
             .any(|entry| self.entry_available_for_request(entry, model, group, now))
+    }
+
+    /// 是否存在排除指定 id 集合后仍可用的凭据（普通 429 换号判断）。
+    pub fn has_available_excluding(
+        &self,
+        model: Option<&str>,
+        group: Option<&str>,
+        excluded_ids: &HashSet<u64>,
+    ) -> bool {
+        let now = Instant::now();
+        self.entries.lock().iter().any(|entry| {
+            !excluded_ids.contains(&entry.id)
+                && self.entry_available_for_request(entry, model, group, now)
+        })
     }
 
     /// 根据负载均衡模式选择下一个凭据
@@ -1787,9 +1840,44 @@ impl MultiTokenManager {
         model: Option<&str>,
         group: Option<&str>,
     ) -> anyhow::Result<CallContext> {
-        self.acquire_context_impl(model, group, true)
+        self.acquire_context_excluding(model, group, &HashSet::new())
+            .await
+    }
+
+    /// 获取 API 调用上下文，并在本次请求内排除指定凭据 id。
+    ///
+    /// 用于非 Failover 模式下普通 429 后的同请求换号：被 429 命中的凭据加入
+    /// `excluded_ids`，避免立即再次选中同一账号。
+    pub async fn acquire_context_excluding(
+        &self,
+        model: Option<&str>,
+        group: Option<&str>,
+        excluded_ids: &HashSet<u64>,
+    ) -> anyhow::Result<CallContext> {
+        self.acquire_context_impl(model, group, true, excluded_ids)
             .await
             .map(|(context, _)| context)
+    }
+
+    /// 获取指定凭据的调用上下文，用于 Admin pin 测试等不参与负载均衡的请求。
+    ///
+    /// - 按 id 精确查找；不存在 / 已禁用时失败
+    /// - 走 `try_ensure_token` 保证 token 可用
+    /// - **不**更新 `current_id`，避免污染调度状态
+    pub async fn acquire_context_for_id(&self, id: u64) -> anyhow::Result<CallContext> {
+        let credentials = {
+            let entries = self.entries.lock();
+            let entry = entries
+                .iter()
+                .find(|e| e.id == id)
+                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+            if entry.disabled {
+                anyhow::bail!("凭据 #{} 已禁用", id);
+            }
+            entry.credentials.clone()
+        };
+
+        self.try_ensure_token(id, &credentials).await
     }
 
     /// 获取 API 调用上下文，并返回本次选择是否使用了 balanced 模式。
@@ -1801,9 +1889,14 @@ impl MultiTokenManager {
         model: Option<&str>,
         group: Option<&str>,
         update_current: bool,
+        excluded_ids: &HashSet<u64>,
     ) -> anyhow::Result<(CallContext, bool)> {
+        // 预算按「当前可用」凭据数计算并封顶，避免禁用/冷却后仍按 total 膨胀重试。
         let total = self.total_count_in_group(group);
-        let max_attempts = (total * MAX_FAILURES_PER_CREDENTIAL as usize).max(1);
+        let available = self.available_count_in_group(group);
+        let max_attempts = (available * MAX_FAILURES_PER_CREDENTIAL as usize)
+            .min(MAX_ACQUIRE_ATTEMPTS)
+            .max(1);
         let mut attempt_count = 0;
 
         loop {
@@ -1827,9 +1920,8 @@ impl MultiTokenManager {
                     let current_id = *self.current_id.lock();
                     let now = Instant::now();
                     let confirmed_available = entries.iter().any(|e| {
-                        !e.disabled
-                            && !e.throttled_until.map(|t| t > now).unwrap_or(false)
-                            && credential_matches_request(&e.credentials, model, group)
+                        !excluded_ids.contains(&e.id)
+                            && self.entry_available_for_request(e, model, group, now)
                             && self.cached_model_support(e.id, model)
                                 == CachedModelSupport::Confirmed
                     });
@@ -1838,10 +1930,8 @@ impl MultiTokenManager {
                         .find(|e| {
                             let model_support = self.cached_model_support(e.id, model);
                             e.id == current_id
-                                && !e.disabled
-                                && !e.throttled_until.map(|t| t > now).unwrap_or(false)
-                                && credential_matches_request(&e.credentials, model, group)
-                                && model_support != CachedModelSupport::Unsupported
+                                && !excluded_ids.contains(&e.id)
+                                && self.entry_available_for_request(e, model, group, now)
                                 && (!confirmed_available
                                     || model_support == CachedModelSupport::Confirmed)
                         })
@@ -1852,12 +1942,29 @@ impl MultiTokenManager {
                     hit
                 } else {
                     // 当前凭据不可用或 balanced 模式，根据负载均衡策略选择
-                    let mut best = self.select_next_credential(model, group);
+                    let mut best = self
+                        .select_next_credential(model, group)
+                        .filter(|(id, _)| !excluded_ids.contains(id));
+                    if best.is_none() {
+                        // 排除集合导致选不到时，再扫一遍可用集合（select 已过滤冷却）
+                        let now = Instant::now();
+                        let entries = self.entries.lock();
+                        best = entries
+                            .iter()
+                            .filter(|e| {
+                                !excluded_ids.contains(&e.id)
+                                    && self.entry_available_for_request(e, model, group, now)
+                            })
+                            .min_by_key(|e| e.credentials.priority)
+                            .map(|e| (e.id, e.credentials.clone()));
+                    }
 
                     // 没有可用凭据：如果是"自动禁用导致全灭"，做一次受控自愈
                     // （受冷却间隔与连续轮数上限约束，避免持续 403 死循环）。
                     if best.is_none() && self.try_self_heal(model, group) {
-                        best = self.select_next_credential(model, group);
+                        best = self
+                            .select_next_credential(model, group)
+                            .filter(|(id, _)| !excluded_ids.contains(id));
                     }
 
                     if let Some((new_id, new_creds)) = best {
@@ -2343,8 +2450,9 @@ impl MultiTokenManager {
                 entry.refresh_failure_count = 0;
                 entry.success_count += 1;
                 entry.last_used_at = Some(Utc::now().to_rfc3339());
-                // 成功 = 风控已解除，提前结束冷却
+                // 成功 = 风控/策略冷却已解除，提前结束冷却
                 entry.throttled_until = None;
+                entry.rate_limited_until = None;
                 tracing::debug!(
                     "凭据 #{} API 调用成功（累计 {} 次）",
                     id,
@@ -2871,7 +2979,11 @@ impl MultiTokenManager {
         let now = Instant::now();
         let available = entries
             .iter()
-            .filter(|e| !e.disabled && !e.throttled_until.map(|t| t > now).unwrap_or(false))
+            .filter(|e| {
+                !e.disabled
+                    && !e.throttled_until.map(|t| t > now).unwrap_or(false)
+                    && !e.rate_limited_until.map(|t| t > now).unwrap_or(false)
+            })
             .count();
 
         ManagerSnapshot {
@@ -2933,6 +3045,11 @@ impl MultiTokenManager {
                         .and_then(|t| t.checked_duration_since(now))
                         .map(|d| d.as_secs())
                         .filter(|s| *s > 0),
+                    rate_limited_remaining_ms: e
+                        .rate_limited_until
+                        .and_then(|t| t.checked_duration_since(now))
+                        .map(|d| d.as_millis() as u64)
+                        .filter(|ms| *ms > 0),
                     endpoint: e.credentials.endpoint.clone(),
                     groups: e.credentials.groups.clone(),
                     source_channel: e.credentials.source_channel.clone(),
@@ -2959,6 +3076,7 @@ impl MultiTokenManager {
                 entry.refresh_failure_count = 0;
                 entry.disabled_reason = None;
                 entry.throttled_until = None;
+                entry.rate_limited_until = None;
                 entry.clear_self_heal_streak();
             } else {
                 entry.disabled_reason = Some(DisabledReason::Manual);
@@ -3011,10 +3129,63 @@ impl MultiTokenManager {
                             .throttled_until
                             .map(|t| t > throttled_now)
                             .unwrap_or(false)
+                        && !e
+                            .rate_limited_until
+                            .map(|t| t > throttled_now)
+                            .unwrap_or(false)
                         && credential_matches_request(&e.credentials, model, group)
                 })
                 .count()
         }
+    }
+
+    /// 标记凭据进入普通 429 策略冷却期。
+    ///
+    /// 普通 429 不表示凭据永久失败，因此不增加连续失败计数、不禁用凭据；
+    /// 如果策略要求换凭据，调度会跳过处于此冷却状态的账号。
+    ///
+    /// 返回除当前凭据外是否仍有其它可用凭据。
+    pub fn report_rate_limited(&self, id: u64, cooldown: StdDuration) -> bool {
+        let now = Instant::now();
+        let until = now + cooldown;
+        let mut entries = self.entries.lock();
+        if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+            if cooldown > StdDuration::ZERO {
+                entry.rate_limited_until = Some(match entry.rate_limited_until {
+                    Some(prev) if prev > until => prev,
+                    _ => until,
+                });
+            }
+            entry.total_failure_count += 1;
+            tracing::warn!(
+                "凭据 #{} 命中普通 429，策略冷却 {}ms",
+                id,
+                cooldown.as_millis()
+            );
+        }
+
+        let current_id = *self.current_id.lock();
+        if current_id == id {
+            if let Some(next) = entries
+                .iter()
+                .filter(|e| {
+                    !e.disabled
+                        && e.id != id
+                        && !e.throttled_until.map(|t| t > now).unwrap_or(false)
+                        && !e.rate_limited_until.map(|t| t > now).unwrap_or(false)
+                })
+                .min_by_key(|e| e.credentials.priority)
+            {
+                *self.current_id.lock() = next.id;
+            }
+        }
+
+        entries.iter().any(|e| {
+            !e.disabled
+                && e.id != id
+                && !e.throttled_until.map(|t| t > now).unwrap_or(false)
+                && !e.rate_limited_until.map(|t| t > now).unwrap_or(false)
+        })
     }
 
     /// 手动解除指定凭据的临时冷却（Admin API）
@@ -3027,7 +3198,8 @@ impl MultiTokenManager {
             .find(|e| e.id == id)
             .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
         entry.throttled_until = None;
-        tracing::info!("凭据 #{} 风控冷却已被手动解除", id);
+        entry.rate_limited_until = None;
+        tracing::info!("凭据 #{} 临时冷却已被手动解除", id);
         Ok(())
     }
 
@@ -3412,7 +3584,10 @@ impl MultiTokenManager {
     pub async fn get_available_models_for_current(
         &self,
     ) -> anyhow::Result<(u64, ListAvailableModelsResponse, bool)> {
-        let (context, is_balanced) = self.acquire_context_impl(None, None, false).await?;
+        let empty = HashSet::new();
+        let (context, is_balanced) = self
+            .acquire_context_impl(None, None, false, &empty)
+            .await?;
         let id = context.id;
         let response = self.refresh_model_cache_for(id, true).await?;
         Ok((id, response, is_balanced))
@@ -3676,6 +3851,7 @@ impl MultiTokenManager {
                 success_count: 0,
                 last_used_at: None,
                 throttled_until: None,
+                rate_limited_until: None,
                 self_heal_consecutive_rounds: 0,
                 self_heal_total_count: 0,
                 last_self_heal_at: None,
@@ -4053,6 +4229,64 @@ impl MultiTokenManager {
     /// 获取负载均衡模式（Admin API）
     pub fn get_load_balancing_mode(&self) -> String {
         self.load_balancing_mode.lock().clone()
+    }
+
+    /// 获取普通 429 重试策略（Admin API / Provider）。
+    pub fn get_retry_policy(
+        &self,
+    ) -> anyhow::Result<(RetryMode, Option<RetryPolicy>, RetryPolicy)> {
+        let mode = *self.retry_mode.lock();
+        let custom = self.retry_policy.lock().clone();
+        let effective = RetryPolicy::effective(mode, custom.as_ref())?;
+        Ok((mode, custom, effective))
+    }
+
+    /// 设置普通 429 重试策略（Admin API）。
+    pub fn set_retry_policy(
+        &self,
+        mode: RetryMode,
+        custom: Option<RetryPolicy>,
+    ) -> anyhow::Result<()> {
+        RetryPolicy::effective(mode, custom.as_ref())?;
+
+        let previous_mode = *self.retry_mode.lock();
+        let previous_custom = self.retry_policy.lock().clone();
+        if previous_mode == mode && previous_custom == custom {
+            return Ok(());
+        }
+
+        *self.retry_mode.lock() = mode;
+        *self.retry_policy.lock() = custom.clone();
+
+        // 切回 Failover 时清掉策略冷却，避免非默认模式残留冷却影响默认路径。
+        if mode == RetryMode::Failover {
+            let mut entries = self.entries.lock();
+            for entry in entries.iter_mut() {
+                entry.rate_limited_until = None;
+            }
+        }
+
+        if let Err(err) = self.persist_retry_policy(mode, custom.as_ref()) {
+            *self.retry_mode.lock() = previous_mode;
+            *self.retry_policy.lock() = previous_custom;
+            return Err(err);
+        }
+
+        tracing::info!("普通 429 重试策略已设置为: {}", mode);
+        Ok(())
+    }
+
+    fn persist_retry_policy(
+        &self,
+        mode: RetryMode,
+        custom: Option<&RetryPolicy>,
+    ) -> anyhow::Result<()> {
+        let mode = mode;
+        let custom = custom.cloned();
+        self.update_config_file(move |config| {
+            config.retry_mode = mode;
+            config.retry_policy = custom;
+        })
     }
 
     fn persist_load_balancing_mode(&self, mode: &str) -> anyhow::Result<()> {
@@ -4737,6 +4971,55 @@ mod tests {
         assert_eq!(manager.available_count(), 1);
     }
 
+    #[tokio::test]
+    async fn acquire_context_for_id_returns_api_key_token_without_changing_current() {
+        let mut cred_a = KiroCredentials::default();
+        cred_a.id = Some(1);
+        cred_a.kiro_api_key = Some("ksk_pin_a".to_string());
+        cred_a.auth_method = Some("api_key".to_string());
+        cred_a.priority = 1;
+
+        let mut cred_b = KiroCredentials::default();
+        cred_b.id = Some(2);
+        cred_b.kiro_api_key = Some("ksk_pin_b".to_string());
+        cred_b.auth_method = Some("api_key".to_string());
+        cred_b.priority = 10;
+
+        let manager =
+            MultiTokenManager::new(Config::default(), vec![cred_a, cred_b], None, None, false)
+                .unwrap();
+        let before = manager.snapshot().current_id;
+
+        let ctx = manager.acquire_context_for_id(2).await.unwrap();
+        assert_eq!(ctx.id, 2);
+        assert_eq!(ctx.token, "ksk_pin_b");
+        assert_eq!(
+            manager.snapshot().current_id,
+            before,
+            "pin 测不得改写 current_id"
+        );
+    }
+
+    #[tokio::test]
+    async fn acquire_context_for_id_rejects_missing_and_disabled() {
+        let mut cred = KiroCredentials::default();
+        cred.id = Some(3);
+        cred.kiro_api_key = Some("ksk_disabled".to_string());
+        cred.auth_method = Some("api_key".to_string());
+
+        let manager =
+            MultiTokenManager::new(Config::default(), vec![cred], None, None, false).unwrap();
+        manager.set_disabled(3, true).unwrap();
+
+        let missing = manager.acquire_context_for_id(999).await;
+        assert!(missing.is_err());
+        assert!(missing.unwrap_err().to_string().contains("不存在"));
+
+        let disabled = manager.acquire_context_for_id(3).await;
+        assert!(disabled.is_err());
+        assert!(disabled.unwrap_err().to_string().contains("已禁用"));
+    }
+
     /// 把所有凭据打到 TooManyFailures 禁用（全灭）
     fn disable_all_via_failures(manager: &MultiTokenManager, ids: &[u64]) {
         for &id in ids {
@@ -5317,6 +5600,78 @@ mod tests {
         std::fs::remove_file(&config_path).unwrap();
     }
 
+    #[test]
+    fn test_set_retry_policy_persists_to_config_file() {
+        let config_path =
+            std::env::temp_dir().join(format!("kiro-retry-policy-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&config_path, r#"{}"#).unwrap();
+
+        let config = Config::load(&config_path).unwrap();
+        let manager =
+            MultiTokenManager::new(config, vec![KiroCredentials::default()], None, None, false)
+                .unwrap();
+
+        let custom = RetryPolicy {
+            rate_limit_cooldown_ms: 500,
+            max_request_retries: 2,
+            base_backoff_ms: 100,
+            max_backoff_ms: 1_000,
+            credential_switch_on_429: false,
+            respect_retry_after: true,
+        };
+        manager
+            .set_retry_policy(RetryMode::Custom, Some(custom.clone()))
+            .unwrap();
+
+        let persisted = Config::load(&config_path).unwrap();
+        assert_eq!(persisted.retry_mode, RetryMode::Custom);
+        assert_eq!(persisted.retry_policy, Some(custom));
+
+        let (mode, custom_opt, effective) = manager.get_retry_policy().unwrap();
+        assert_eq!(mode, RetryMode::Custom);
+        assert_eq!(custom_opt, persisted.retry_policy);
+        assert_eq!(effective.max_request_retries, 2);
+
+        std::fs::remove_file(&config_path).unwrap();
+    }
+
+    #[test]
+    fn test_report_rate_limited_skips_credential_without_disabling() {
+        let mut cred1 = KiroCredentials::default();
+        cred1.access_token = Some("t1".to_string());
+        cred1.expires_at = Some((Utc::now() + Duration::hours(1)).to_rfc3339());
+        cred1.priority = 0;
+        let mut cred2 = KiroCredentials::default();
+        cred2.access_token = Some("t2".to_string());
+        cred2.expires_at = Some((Utc::now() + Duration::hours(1)).to_rfc3339());
+        cred2.priority = 1;
+
+        let manager =
+            MultiTokenManager::new(Config::default(), vec![cred1, cred2], None, None, false)
+                .unwrap();
+
+        assert_eq!(
+            manager.select_next_credential(None, None).map(|(id, _)| id),
+            Some(1)
+        );
+        assert!(manager.report_rate_limited(1, StdDuration::from_millis(1_000)));
+        assert_eq!(
+            manager.select_next_credential(None, None).map(|(id, _)| id),
+            Some(2)
+        );
+
+        let snapshot = manager.snapshot();
+        let first = snapshot.entries.iter().find(|entry| entry.id == 1).unwrap();
+        assert!(!first.disabled);
+        assert!(first.rate_limited_remaining_ms.is_some());
+
+        manager.clear_throttle(1).unwrap();
+        assert_eq!(
+            manager.select_next_credential(None, None).map(|(id, _)| id),
+            Some(1)
+        );
+    }
+
     #[tokio::test]
     async fn test_multi_token_manager_acquire_context_auto_recovers_all_disabled() {
         let config = Config::default();
@@ -5392,8 +5747,9 @@ mod tests {
         assert_eq!(manager.snapshot().current_id, 1);
         manager.report_success(1);
 
+        let empty = HashSet::new();
         let (context, is_balanced) = manager
-            .acquire_context_impl(None, None, false)
+            .acquire_context_impl(None, None, false, &empty)
             .await
             .unwrap();
 
@@ -6420,6 +6776,24 @@ mod tests {
         assert_eq!(manager.total_count_in_group(Some("g2")), 1); // B
         assert_eq!(manager.total_count_in_group(None), 3); // 全部
         assert_eq!(manager.total_count_in_group(Some("none")), 0);
+
+        // available_count_in_group 与 total 在全可用时一致
+        assert_eq!(manager.available_count_in_group(Some("g1")), 2);
+        assert_eq!(manager.available_count_in_group(None), 3);
+
+        // 禁用一个凭据后：total 不变，available 回落——这是 acquire/重试预算的正确基数
+        manager.set_disabled(1, true).unwrap();
+        assert_eq!(manager.total_count_in_group(None), 3, "total 仍含禁用凭据");
+        assert_eq!(
+            manager.available_count_in_group(None),
+            2,
+            "available 应排除禁用凭据"
+        );
+        assert_eq!(
+            manager.available_count_in_group(Some("g1")),
+            1,
+            "g1 少了被禁用的 A"
+        );
     }
 
     #[test]

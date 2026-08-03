@@ -568,6 +568,42 @@ impl TraceStore {
         }
     }
 
+    /// 清空全部 trace 记录（traces + 关联 attempts）。返回删除的 traces 行数。
+    /// 用于管理面板「清空请求日志」。失败仅 warn，返回 0。
+    pub fn clear_all(&self) -> usize {
+        let mut conn = self.conn.lock();
+        let tx = match conn.transaction() {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("trace 清空事务失败: {}", e);
+                return 0;
+            }
+        };
+        let res = (|| -> rusqlite::Result<usize> {
+            tx.execute("DELETE FROM trace_attempts", [])?;
+            let n = tx.execute("DELETE FROM traces", [])?;
+            Ok(n)
+        })();
+        match res {
+            Ok(n) => match tx.commit() {
+                Ok(()) => {
+                    if n > 0 {
+                        tracing::info!("已清空全部 trace 记录（{} 条）", n);
+                    }
+                    n
+                }
+                Err(e) => {
+                    tracing::warn!("trace 清空提交失败: {}", e);
+                    0
+                }
+            },
+            Err(e) => {
+                tracing::warn!("trace 清空失败: {}", e);
+                0
+            }
+        }
+    }
+
     /// 删除指定凭据关联的 trace 记录，避免删除账号后新账号复用同一 credential_id
     /// 时继承旧账号的失败统计。
     pub fn delete_for_credential(&self, credential_id: u64) {
@@ -872,6 +908,34 @@ mod tests {
                 .is_empty(),
             "deleted credential traces should not attach to a future account with the same id"
         );
+    }
+
+    #[test]
+    fn clear_all_removes_everything() {
+        let store = mem_store();
+        store.insert(&sample(TraceSample {
+            trace_id: "t1",
+            status: "success",
+            credential_id: 5,
+            model: "m1",
+        }));
+        store.insert(&sample(TraceSample {
+            trace_id: "t2",
+            status: "error",
+            credential_id: 6,
+            model: "m2",
+        }));
+        let cleared = store.clear_all();
+        assert_eq!(cleared, 2);
+        assert!(
+            store
+                .query(&TraceQuery {
+                    limit: 50,
+                    ..Default::default()
+                })
+                .is_empty()
+        );
+        assert!(store.failure_stats().is_empty());
     }
 
     #[test]
