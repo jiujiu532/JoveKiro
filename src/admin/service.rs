@@ -27,7 +27,7 @@ use crate::kiro::provider::KiroProvider;
 use crate::kiro::token_manager::{
     IdcReloginCredentials, MultiTokenManager, RefreshTokenInvalidError,
 };
-use crate::model::config::{Config, RetryMode};
+use crate::model::config::{Config, RetryMode, RetryPolicy};
 
 use super::error::AdminServiceError;
 use super::proxy_pool::{GetUrlResult, ProxyPoolManager};
@@ -1029,10 +1029,14 @@ impl AdminService {
         let provider = self.kiro_provider.as_ref().ok_or_else(|| {
             AdminServiceError::InternalError("KiroProvider 未初始化，无法测试响应".to_string())
         })?;
-        let result = provider
-            .test_credential_response(id, &model)
-            .await
-            .map_err(|e| self.classify_balance_error(e, id))?;
+        // 与 /models/test 对齐：90s 超时，避免上游挂起拖死 Admin 请求
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(90),
+            provider.test_credential_response(id, &model),
+        )
+        .await
+        .map_err(|_| AdminServiceError::UpstreamError("凭据响应测试超时".to_string()))?
+        .map_err(|e| self.classify_balance_error(e, id))?;
 
         Ok(CredentialResponseTestResponse {
             id: result.credential_id,
@@ -2100,9 +2104,12 @@ impl AdminService {
         let mode = req.mode.parse::<RetryMode>().map_err(|e| {
             AdminServiceError::InvalidCredential(format!("无效的 429 重试策略: {}", e))
         })?;
+        // 校验失败 → 400；落盘/内部状态失败 → 500（与 load-balancing 一致）
+        RetryPolicy::effective(mode, req.custom_policy.as_ref())
+            .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
         self.token_manager
             .set_retry_policy(mode, req.custom_policy.clone())
-            .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
 
         self.get_retry_policy()
     }

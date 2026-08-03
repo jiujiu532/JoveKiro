@@ -392,10 +392,9 @@ impl KiroProvider {
             .with_agent_continuation_id(conversation_id)
             .with_agent_task_type("vibe")
             .with_chat_trigger_type("MANUAL")
-            .with_current_message(CurrentMessage::new(UserInputMessage::new(
-                "hello",
-                mapped_model.clone(),
-            )));
+            .with_current_message(CurrentMessage::new(
+                UserInputMessage::new("hello", mapped_model.clone()).with_origin("AI_EDITOR"),
+            ));
         let request = KiroRequest {
             conversation_state: state,
             profile_arn: None,
@@ -459,6 +458,11 @@ impl KiroProvider {
     }
 
     /// 内部方法：带重试逻辑的 MCP API 调用
+    ///
+    /// 范围说明（相对 API 路径有意收窄，非回归）：
+    /// - 不走 endpoint.fallback_chain（MCP 绑定固定 target/协议，ide↔runtime 切换无意义）
+    /// - 不按 524 单独 fail-fast / 不按 account_throttle 专用分支换号
+    /// - 仍共享 RetryPolicy / Failover 预算与普通 429 换号策略
     async fn call_mcp_with_retry(
         &self,
         request_body: &str,
@@ -639,7 +643,10 @@ impl KiroProvider {
                         let cooldown = retry_after.unwrap_or_else(|| {
                             Duration::from_millis(retry_policy.rate_limit_cooldown_ms)
                         });
-                        self.token_manager.report_rate_limited(ctx.id, cooldown);
+                        // 与 API 路径一致：仅 cooldown>0 时写入策略冷却，避免 Turbo 等 0ms 策略误增 total_failure
+                        if cooldown > Duration::ZERO {
+                            self.token_manager.report_rate_limited(ctx.id, cooldown);
+                        }
                         tracing::info!(
                             "MCP 凭据 #{} 返回普通 429，按 {} 策略优先切换其它凭据",
                             ctx.id,
@@ -704,9 +711,11 @@ impl KiroProvider {
     /// 内部方法：带重试逻辑的 API 调用
     ///
     /// 重试策略：
-    /// - Failover（默认）: max_retries = min(可用账号数 × 3, 4)，普通 429 只退避不换号
+    /// - Failover（默认）: max_retries = min(同组 total 账号数 × 3, 4)，普通 429 只退避不换号
     /// - 其它 RetryMode: 按 effective policy 放大，硬顶 MAX_POLICY_TOTAL_RETRIES
     /// - 408|429|5xx 先走同号 fallback_chain（不计 attempt），再 account_throttle / 普通退避
+    ///
+    /// 注：acquire 预算用 available×3 cap 6；此处 max_retries 仍按 total，以保持 0.7.4 默认零回归。
     async fn call_api_with_retry(
         &self,
         request_body: &str,
@@ -714,7 +723,7 @@ impl KiroProvider {
         sink: Option<&dyn TraceSink>,
         group: Option<&str>,
     ) -> anyhow::Result<KiroCallResult> {
-        // 重试预算：Failover 必须对齐 0.7.4 的 total 公式；非 Failover 也按同组账号数放大
+        // 重试预算：Failover 必须对齐 0.7.4 的 total 公式；非 Failover 也按同组 total 放大
         let total_credentials = self.token_manager.total_count_in_group(group).max(1);
         let (retry_mode, retry_policy) = self.effective_retry_policy()?;
         let max_retries = Self::max_retries(total_credentials, retry_mode, &retry_policy);

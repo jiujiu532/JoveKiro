@@ -66,6 +66,18 @@ git diff --check
 
 无本地 Docker。
 
+## 6.1 审查修复（A+B+C 后多 agent 并行）
+
+| 级别 | 项 | 处理 |
+|------|----|------|
+| HIGH | acquire 入口 available=0 时 max_attempts=1，自愈后不重算 | `acquire_max_attempts` + heal 成功后重算；单测 |
+| MED | pin 测缺 `with_origin` / 无超时 | provider + service 90s timeout |
+| MED | MCP 无条件 `report_rate_limited`（含 cooldown=0） | 仅 `cooldown > 0` |
+| MED | `set_retry_policy` 落盘 IO 映射 400 | 校验 400 / persist 500 |
+| MED | MCP 无 fallback_chain / 524 / account_throttle | **有意 scope 收窄**；provider 注释说明 |
+| LOW | Failover 注释写「可用」实为 total | 已改注释 |
+| defer | `report_rate_limited` 仍 `total_failure_count+=1`；clear_traces 静默 0 | 第二波再看 |
+
 ## 7. Parent/Child
 
 默认单任务 phase commits。若并行多人再拆：

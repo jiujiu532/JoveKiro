@@ -1181,6 +1181,15 @@ pub struct MultiTokenManager {
 const MAX_FAILURES_PER_CREDENTIAL: u32 = 3;
 /// acquire 预算硬顶：避免大量凭据时 token 刷新往返把首字延迟拉长
 const MAX_ACQUIRE_ATTEMPTS: usize = 6;
+
+/// 按当前可用凭据数计算 acquire 预算：`available × 3`，硬顶 6，至少 1。
+///
+/// 自愈复活凭据后必须用最新 available 重算，不能沿用入口处 available=0 时的 1。
+fn acquire_max_attempts(available: usize) -> usize {
+    (available * MAX_FAILURES_PER_CREDENTIAL as usize)
+        .min(MAX_ACQUIRE_ATTEMPTS)
+        .max(1)
+}
 /// 统计数据持久化防抖间隔
 const STATS_SAVE_DEBOUNCE: StdDuration = StdDuration::from_secs(30);
 
@@ -1892,18 +1901,16 @@ impl MultiTokenManager {
         excluded_ids: &HashSet<u64>,
     ) -> anyhow::Result<(CallContext, bool)> {
         // 预算按「当前可用」凭据数计算并封顶，避免禁用/冷却后仍按 total 膨胀重试。
+        // 自愈成功后会在环内重算 max_attempts（见 try_self_heal 分支）。
         let total = self.total_count_in_group(group);
-        let available = self.available_count_in_group(group);
-        let max_attempts = (available * MAX_FAILURES_PER_CREDENTIAL as usize)
-            .min(MAX_ACQUIRE_ATTEMPTS)
-            .max(1);
+        let mut max_attempts = acquire_max_attempts(self.available_count_in_group(group));
         let mut attempt_count = 0;
 
         loop {
             if attempt_count >= max_attempts {
                 anyhow::bail!(
                     "所有凭据均无法获取有效 Token（可用: {}/{}）",
-                    self.available_count(),
+                    self.available_count_in_group(group),
                     total
                 );
             }
@@ -1962,6 +1969,10 @@ impl MultiTokenManager {
                     // 没有可用凭据：如果是"自动禁用导致全灭"，做一次受控自愈
                     // （受冷却间隔与连续轮数上限约束，避免持续 403 死循环）。
                     if best.is_none() && self.try_self_heal(model, group) {
+                        // 入口 available=0 时预算只有 1；复活后若不重算，首个 token 失败就会
+                        // 立刻耗尽预算退出，违背 AC-R4「自愈后应有完整重试机会」。
+                        max_attempts =
+                            acquire_max_attempts(self.available_count_in_group(group));
                         best = self
                             .select_next_credential(model, group)
                             .filter(|(id, _)| !excluded_ids.contains(id));
@@ -5047,6 +5058,16 @@ mod tests {
     }
 
     #[test]
+    fn acquire_max_attempts_scales_with_available_and_caps() {
+        // available=0 时入口预算为 1；自愈复活后必须按新 available 重算（AC-R4）
+        assert_eq!(acquire_max_attempts(0), 1);
+        assert_eq!(acquire_max_attempts(1), 3);
+        assert_eq!(acquire_max_attempts(2), 6);
+        assert_eq!(acquire_max_attempts(3), 6, "硬顶 MAX_ACQUIRE_ATTEMPTS=6");
+        assert_eq!(acquire_max_attempts(10), 6);
+    }
+
+    #[test]
     fn self_heal_recovers_disabled_credentials() {
         let manager = MultiTokenManager::new(
             Config::default(),
@@ -5060,6 +5081,11 @@ mod tests {
         disable_all_via_failures(&manager, &[1, 2]);
         assert!(manager.try_self_heal(None, None), "全灭且启用时应执行自愈");
         assert_eq!(manager.available_count(), 2, "自愈后应恢复全部凭据");
+        // 与 acquire 环内重算一致：复活后预算应从 1 抬到 available×3 cap 6
+        assert_eq!(
+            acquire_max_attempts(manager.available_count_in_group(None)),
+            6
+        );
 
         let (_, _, _, _, consecutive, total) = manager.get_self_heal_config();
         assert_eq!(consecutive, 1);
