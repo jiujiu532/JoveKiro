@@ -418,6 +418,6 @@ jobs:
           gh release create "${{ needs.prepare.outputs.tag }}" release-assets/* \
             --repo "${{ github.repository }}" \
             --target "${{ needs.prepare.outputs.target }}" \
-            --title "Kiro.rs ${{ needs.prepare.outputs.version }}" \
+            --title "JoveKiro ${{ needs.prepare.outputs.version }}" \
             --notes-file RELEASE_NOTES.md \
             "${PRERELEASE_ARGS[@]}"

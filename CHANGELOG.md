@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file. The format
 loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-08-03
+
+本 fork（[jiujiu532/JoveKiro](https://github.com/jiujiu532/JoveKiro)）版本线从 **0.5.0** 起算（与上游 0.7.x 编号脱钩）。在线更新与 GitHub 链接已指向本仓库。
+
+### 新增 / 适配
+- 凭据 pin 测 API 与 Admin「测试响应」对话框
+- ide ↔ runtime 端点 `fallback_chain`
+- `RetryPolicy` / `RetryMode`（默认 Failover 保守路径）
+- 请求时**模型映射**（默认空表，不预置 gpt 折叠）与顶栏管理 UI
+- 自愈后重算 acquire 预算等审查修复
+
+### 文档
+- 重写 `README.md`（中文）与新增 `README.en.md`（英文）
+
+### 仓库
+- 更新检查 / 二进制下载源：`jiujiu532/JoveKiro`
+- Admin UI GitHub 图标指向本仓库
+
+---
+
 ## [0.7.4] - 2026-07-28
 
 主题：**修复 IdC / Enterprise 重新登录后 Token 无法刷新，以及持续 403 场景下“全账号自愈”陷入 `全禁 → 自愈 → 403 → 再禁` 死循环的问题**。本版合并 [PR #52](https://github.com/ZyphrZero/kiro.rs/pull/52) 与 [issue #51](https://github.com/ZyphrZero/kiro.rs/issues/51) 的修复：重新登录会整体替换与 OIDC 客户端绑定的凭据；账号池则精准识别 403 封禁，并通过配置驱动的**节流 + 连续上限 + 可观测**治理自愈行为。新增配置字段均 `serde(default)`，旧 `config.json` 无需改动。
