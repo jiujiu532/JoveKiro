@@ -5,3 +5,34 @@
 
 ---
 
+
+## 2026-08-03 A+B+C
+- 完成 pin test / fallback_chain+runtime / RetryPolicy Admin 接线
+- 本地 commit 6a52713；本机无 cargo，未跑 cargo test
+- 未 push
+## 2026-08-03 review fix
+- commit 51fee7a: heal recompute acquire budget; pin origin+timeout; MCP cooldown guard; set_retry_policy 400/500; MCP scope note
+
+
+## Session 1: 参考仓 A+B+C + 测试响应 + 模型映射
+
+**Date**: 2026-08-03
+**Task**: 参考仓 A+B+C + 测试响应 + 模型映射
+**Branch**: `main`
+
+### Summary
+
+移植 pin 测/endpoint fallback/RetryPolicy；审查修 acquire 自愈预算与 retry 400/500；Admin UI 测试响应；模型映射空默认 + post_messages 改写 + topbar；code-spec 同步
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `6a52713` | (see git log) |
+| `51fee7a` | (see git log) |
+| `0ec1d8b` | (see git log) |
+| `53c80ce` | (see git log) |
+
+### Status
+
+[OK] **Completed**
