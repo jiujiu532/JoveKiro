@@ -87,6 +87,23 @@ export interface ModelTestResponse {
   creditUnit?: string
 }
 
+// 凭据响应测试请求
+export interface CredentialResponseTestRequest {
+  model?: string
+}
+
+// 凭据响应测试结果（脱敏，不含 token）
+export interface CredentialResponseTestResponse {
+  id: number
+  model: string
+  success: boolean
+  latencyMs: number
+  httpStatus?: number
+  endpoint?: string
+  responseSnippet?: string
+  error?: string
+}
+
 // 成功响应
 export interface SuccessResponse {
   success: boolean
@@ -590,3 +607,23 @@ export interface UpdateGroupRequest {
   /** 新备注；空字符串清除；undefined 保留原值 */
   description?: string
 }
+
+// ============ 模型映射（请求时模型名转发） ============
+
+export interface ModelMapping {
+  /** 源模型名（客户端请求里出现的名字，如 gpt-5.5） */
+  source: string
+  /** 目标模型名（转发到后端实际使用的名字，如 claude-opus-4.8） */
+  target: string
+}
+
+export interface ModelMappingsResponse {
+  total: number
+  mappings: ModelMapping[]
+}
+
+export interface UpsertModelMappingRequest {
+  source: string
+  target: string
+}
+

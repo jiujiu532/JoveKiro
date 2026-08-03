@@ -1208,3 +1208,29 @@ pub struct DeleteGroupQuery {
     #[serde(default)]
     pub force: bool,
 }
+
+// ============ 模型映射（请求时模型名转发） ============
+
+/// 模型映射列表响应
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelMappingsResponse {
+    pub total: usize,
+    pub mappings: Vec<super::model_mapping::ModelMapping>,
+}
+
+/// 新增/更新单条映射
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertModelMappingRequest {
+    pub source: String,
+    pub target: String,
+}
+
+/// 整表替换
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceModelMappingsRequest {
+    pub mappings: Vec<super::model_mapping::ModelMapping>,
+}
+

@@ -14,6 +14,7 @@ use axum::{
 
 use super::client_keys::SharedClientKeyManager;
 use super::groups::SharedGroupManager;
+use super::model_mapping::SharedModelMappingManager;
 use super::service::AdminService;
 use super::types::AdminErrorResponse;
 use super::usage_stats::SharedAggregator;
@@ -35,6 +36,8 @@ pub struct AdminState {
     pub trace_store: SharedTraceStore,
     /// 账号分组注册表（持久化到 groups.json）
     pub groups: SharedGroupManager,
+    /// 模型映射（持久化到 model_mappings.json，与 anthropic 路由共享）
+    pub model_mappings: SharedModelMappingManager,
 }
 
 impl AdminState {
@@ -45,6 +48,7 @@ impl AdminState {
         usage_aggregator: SharedAggregator,
         trace_store: SharedTraceStore,
         groups: SharedGroupManager,
+        model_mappings: SharedModelMappingManager,
     ) -> Self {
         Self {
             admin_api_key: Arc::new(RwLock::new(admin_api_key.into())),
@@ -53,6 +57,7 @@ impl AdminState {
             usage_aggregator,
             trace_store,
             groups,
+            model_mappings,
         }
     }
 }

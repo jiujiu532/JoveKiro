@@ -1,7 +1,7 @@
 import { forwardRef, useEffect, useState, type ComponentPropsWithoutRef } from 'react'
 import {
   Activity, RefreshCw, UploadCloud, Settings, Key, Wand2, Eye, EyeOff, Copy,
-  MoreHorizontal, ShieldAlert, ShieldCheck, Boxes, HeartPulse, HeartCrack,
+  MoreHorizontal, ShieldAlert, ShieldCheck, Boxes, HeartPulse, HeartCrack, Shuffle,
 } from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
@@ -26,6 +26,7 @@ import { updateAdminKey, type SelfHealConfigPatch } from '@/api/credentials'
 import { extractErrorMessage, generateApiKey } from '@/lib/utils'
 import { ImageUpdateDialog } from '@/components/image-update-dialog'
 import { AvailableModelsDialog } from '@/components/available-models-dialog'
+import { ModelMappingsDialog } from '@/components/model-mappings-dialog'
 
 /**
  * 顶栏右侧通用工具栏：负载均衡切换、可用模型、刷新、在线更新、设置（Key 管理）。
@@ -47,6 +48,7 @@ export function TopbarTools({ compact = false }: TopbarToolsProps) {
 
   const [imageUpdateOpen, setImageUpdateOpen] = useState(false)
   const [modelsDialogOpen, setModelsDialogOpen] = useState(false)
+  const [modelMappingsOpen, setModelMappingsOpen] = useState(false)
   const [keyDialogOpen, setKeyDialogOpen] = useState(false)
   const [newKey, setNewKey] = useState('')
   const [showPlain, setShowPlain] = useState(false)
@@ -117,6 +119,7 @@ export function TopbarTools({ compact = false }: TopbarToolsProps) {
     loadBalancingMode: loadBalancingData?.mode,
     openImageUpdate: () => setImageUpdateOpen(true),
     openModels: () => setModelsDialogOpen(true),
+    openModelMappings: () => setModelMappingsOpen(true),
     openKeyDialog,
     throttleConfig,
     updateCheck,
@@ -136,6 +139,7 @@ export function TopbarTools({ compact = false }: TopbarToolsProps) {
         open={modelsDialogOpen}
         onOpenChange={setModelsDialogOpen}
       />
+      <ModelMappingsDialog open={modelMappingsOpen} onOpenChange={setModelMappingsOpen} />
 
       <Dialog
         open={keyDialogOpen}
@@ -243,6 +247,7 @@ interface ToolControls {
   openImageUpdate: () => void
   openKeyDialog: () => void
   openModels: () => void
+  openModelMappings: () => void
   throttleConfig?: { failover: boolean; cooldownSecs: number }
   updateCheck?: { hasUpdate: boolean; latestVersion: string; currentVersion: string }
   updateCooldown: (secs: number) => void
@@ -261,6 +266,7 @@ function FullTools({ controls }: { controls: ToolControls }) {
       />
       <SelfHealConfigButton />
       <ModelsButton onOpen={controls.openModels} />
+      <ModelMappingsButton onOpen={controls.openModelMappings} />
       <RefreshButton onRefresh={controls.handleRefresh} />
       <ImageUpdateButton controls={controls} />
       <KeySettingsMenu onOpenKeyDialog={controls.openKeyDialog} />
@@ -303,6 +309,9 @@ function CompactTools({ controls }: { controls: ToolControls }) {
         <DropdownMenuItem onSelect={controls.openModels}>
           <Boxes />可用模型
         </DropdownMenuItem>
+        <DropdownMenuItem onSelect={controls.openModelMappings}>
+          <Shuffle />模型映射
+        </DropdownMenuItem>
         <DropdownMenuItem onSelect={controls.openImageUpdate}>
           <UploadCloud />镜像在线更新
         </DropdownMenuItem>
@@ -342,6 +351,14 @@ function ModelsButton({ onOpen }: { onOpen: () => void }) {
   return (
     <Button variant="ghost" size="icon" onClick={onOpen} title="可用模型">
       <Boxes className="h-4 w-4" />
+    </Button>
+  )
+}
+
+function ModelMappingsButton({ onOpen }: { onOpen: () => void }) {
+  return (
+    <Button variant="ghost" size="icon" onClick={onOpen} title="模型映射">
+      <Shuffle className="h-4 w-4" />
     </Button>
   )
 }

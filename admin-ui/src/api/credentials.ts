@@ -5,6 +5,8 @@ import type {
   BalanceResponse,
   AvailableModelsResponse,
   ModelTestResponse,
+  CredentialResponseTestRequest,
+  CredentialResponseTestResponse,
   SuccessResponse,
   SetDisabledRequest,
   SetPriorityRequest,
@@ -168,6 +170,19 @@ export async function testModel(modelId: string): Promise<ModelTestResponse> {
   const { data } = await api.post<ModelTestResponse>(
     '/models/test',
     { modelId },
+    { timeout: 100000 },
+  )
+  return data
+}
+
+// 使用指定凭据发送一次 hello 响应测试；超时略长于服务端 90s
+export async function testCredentialResponse(
+  id: number,
+  req: CredentialResponseTestRequest = {},
+): Promise<CredentialResponseTestResponse> {
+  const { data } = await api.post<CredentialResponseTestResponse>(
+    `/credentials/${id}/test`,
+    req,
     { timeout: 100000 },
   )
   return data

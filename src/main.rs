@@ -219,6 +219,19 @@ async fn main() {
         }
     }
 
+    // 模型映射：请求时源模型名 → 目标模型名。默认空表，不预置 gpt 折叠。
+    let model_mappings_path = admin::model_mapping::default_path_in(&cache_dir);
+    let model_mapping_manager = std::sync::Arc::new(
+        admin::ModelMappingManager::load(&model_mappings_path).unwrap_or_else(|e| {
+            tracing::warn!(
+                "加载模型映射失败 ({}): {}",
+                model_mappings_path.display(),
+                e
+            );
+            admin::ModelMappingManager::new()
+        }),
+    );
+
     // 请求链路追踪存储（SQLite，traces.db）。失败不致命：trace 不可用但服务正常。
     let trace_store: Option<admin::SharedTraceStore> = match admin::TraceStore::open(
         cache_dir.join("traces.db"),
@@ -273,6 +286,7 @@ async fn main() {
         Some(usage_aggregator.clone()),
         Some(cache_meter.clone()),
         trace_store.clone(),
+        Some(model_mapping_manager.clone()),
     );
 
     // 构建 Admin API 路由（配置了非空 adminApiKey 时启用）
@@ -302,6 +316,7 @@ async fn main() {
                 usage_aggregator.clone(),
                 admin_trace_store,
                 group_manager.clone(),
+                model_mapping_manager.clone(),
             );
 
             // 启动余额后台刷新调度器（每 5 分钟一次，与缓存 TTL 对齐）

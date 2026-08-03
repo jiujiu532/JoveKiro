@@ -574,11 +574,25 @@ pub async fn get_models(
 /// POST /v1/messages
 ///
 /// 创建消息（对话）
+
+/// 请求时模型映射：命中则就地改写 model。
+fn apply_model_mapping(state: &AppState, model: &mut String) {
+    if let Some(mappings) = &state.model_mappings {
+        if let Some(target) = mappings.resolve(model) {
+            if target != *model {
+                tracing::info!(from = %model, to = %target, "模型映射命中");
+                *model = target;
+            }
+        }
+    }
+}
+
 pub async fn post_messages(
     State(state): State<AppState>,
     Extension(key_ctx): Extension<KeyContext>,
     JsonExtractor(mut payload): JsonExtractor<MessagesRequest>,
 ) -> Response {
+    apply_model_mapping(&state, &mut payload.model);
     // Count the image budget on inbound to provide precise diagnostics for later context-window-full errors
     let img_stats = count_image_budget(&payload);
     tracing::info!(
@@ -1450,6 +1464,7 @@ pub async fn post_messages_cc(
     Extension(key_ctx): Extension<KeyContext>,
     JsonExtractor(mut payload): JsonExtractor<MessagesRequest>,
 ) -> Response {
+    apply_model_mapping(&state, &mut payload.model);
     tracing::info!(
         model = %payload.model,
         max_tokens = %payload.max_tokens,

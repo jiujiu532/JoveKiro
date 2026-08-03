@@ -15,6 +15,7 @@ import {
   ScrollText,
   Boxes,
   Wallet,
+  MessageCircle,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -71,6 +72,8 @@ interface CredentialCardProps {
   failureStats?: { auth: number; throttle: number; other: number };
   /** 展示形态：卡片（默认）或紧凑列表行 */
   view?: "card" | "list";
+  /** 打开响应测试弹窗 */
+  onTestResponse?: (id: number) => void;
 }
 
 function formatLastUsed(lastUsedAt: string | null): string {
@@ -198,6 +201,7 @@ export function CredentialCard({
   onRefreshBalance,
   failureStats,
   view = "card",
+  onTestResponse,
 }: CredentialCardProps) {
   const [editingPriority, setEditingPriority] = useState(false);
   const [priorityValue, setPriorityValue] = useState(
@@ -478,6 +482,14 @@ export function CredentialCard({
         >
           <Boxes />
           查看可用模型
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          onSelect={() => onTestResponse?.(credential.id)}
+          disabled={credential.disabled}
+          title={credential.disabled ? "已禁用凭据无法测试" : undefined}
+        >
+          <MessageCircle />
+          测试响应
         </DropdownMenuItem>
         {throttleRemaining > 0 && (
           <DropdownMenuItem
