@@ -58,18 +58,18 @@
 - 客户端 Key 分发：Admin 面板生成 `sk-...` Key，支持独立启停、轮换、分组和统计；鉴权不强制 Key 前缀。
 - **Admin UI**：概览、凭据管理、客户端 Key、请求日志四个主视图。
 - 代理能力：全局代理、凭据级代理、代理池、健康检查、轮询分配。
-- **在线更新**：从 GitHub Release / Docker Hub 拉取新版本，支持镜像定时自动更新与手动回退。
-- **多平台发布**：GitHub Release 构建 Windows、Linux、macOS 和 Docker Hub 多架构镜像。
+- **在线更新**：从 GitHub Release / GHCR 拉取新版本，支持镜像定时自动更新与手动回退。
+- **多平台发布**：GitHub Release 构建 Windows、Linux、macOS 和 GHCR 多架构镜像。
 
 <a id="quick-start"></a>
 ## 🚀 快速开始
 
 ### Docker
 
-推荐生产部署使用 Docker。仓库提供的 `docker-compose.yml` 默认使用 Docker Hub 镜像：
+推荐生产部署使用 Docker。仓库提供的 `docker-compose.yml` 默认使用 GHCR 镜像：
 
 ```yaml
-image: ${KIRO_RS_IMAGE:-zyphrzero/kiro-rs:latest}
+image: ${KIRO_RS_IMAGE:-ghcr.io/jiujiu532/jovekiro:latest}
 ports:
   - "8990:8990"
 volumes:
@@ -79,9 +79,9 @@ volumes:
 部署：
 
 ```bash
-mkdir -p /opt/kiro-rs/data
-cd /opt/kiro-rs
-curl -O https://raw.githubusercontent.com/ZyphrZero/kiro.rs/master/docker-compose.yml
+mkdir -p /opt/jovekiro/data
+cd /opt/jovekiro
+curl -O https://raw.githubusercontent.com/jiujiu532/JoveKiro/main/docker-compose.yml
 docker compose up -d
 ```
 
@@ -121,12 +121,12 @@ docker compose logs --tail=200 kiro-rs
 指定镜像版本：
 
 ```bash
-KIRO_RS_IMAGE=zyphrzero/kiro-rs:0.7.3 docker compose up -d
+KIRO_RS_IMAGE=ghcr.io/jiujiu532/jovekiro:0.7.4 docker compose up -d
 ```
 
 ### 下载二进制
 
-正式版本会在 [GitHub Release](https://github.com/ZyphrZero/kiro.rs/releases/latest) 中发布以下平台产物：
+正式版本会在 [GitHub Release](https://github.com/jiujiu532/JoveKiro/releases/latest) 中发布以下平台产物：
 
 - Windows x64
 - Linux x64 / arm64
@@ -793,16 +793,16 @@ credential.proxyUrl -> config.proxyUrl -> direct
 - 校验 `Cargo.toml` 版本和 tag 一致。
 - 构建 Admin UI。
 - 构建多平台二进制。
-- 构建并推送 Docker Hub 多架构镜像。
+- 构建并推送 GHCR 多架构镜像。
 - 创建 GitHub Release。
 
-当前稳定版：[v0.7.3](https://github.com/ZyphrZero/kiro.rs/releases/tag/v0.7.3)。
+当前稳定版请见 [Releases](https://github.com/jiujiu532/JoveKiro/releases)。
 
-Docker 镜像：
+Docker 镜像（GHCR）：
 
-- `zyphrzero/kiro-rs:<version>`
-- `zyphrzero/kiro-rs:latest`
-- `zyphrzero/kiro-rs:beta`（master beta 构建）
+- `ghcr.io/jiujiu532/jovekiro:<version>`
+- `ghcr.io/jiujiu532/jovekiro:latest`
+- `ghcr.io/jiujiu532/jovekiro:beta`（main 分支 beta 构建）
 
 容器内在线更新会下载对应平台二进制并替换当前可执行文件；替换后进程退出，由 Docker `restart: unless-stopped` 拉起新进程。回退依赖本地 `<exe>.backup`。
 
