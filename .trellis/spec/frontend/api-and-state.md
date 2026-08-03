@@ -1,0 +1,71 @@
+# Frontend API & State
+
+---
+
+## HTTP client
+
+- Base path: `/api/admin`
+- Header: `x-api-key: <adminApiKey from localStorage>`
+- Implementation today: **each** of `api/*.ts` creates its own `axios` instance with interceptors
+
+When touching API layer:
+
+- Prefer adding helpers next to existing modules rather than a third HTTP stack
+- If consolidating clients, keep header injection + error shape compatible
+- Batch import uses **fetch + SSE** (`ReadableStream`), not axios/EventSource — keep that path for POST+stream
+
+Error parsing: `lib/utils.ts` `parseError` / `extractErrorMessage` expecting backend `{ error: { type, message } }` style payloads.
+
+---
+
+## Auth flow
+
+1. `LoginPage` saves key → probes with a real API call (e.g. credentials list)
+2. `App` treats presence of stored key as logged-in
+3. Logout clears storage
+4. There is **no global axios 401 → force logout** today; failed calls surface via toast/UI
+
+Do not store upstream Kiro tokens in the browser — only admin key.
+
+---
+
+## React Query
+
+Provider defaults in `main.tsx` (short staleTime, no refetch on focus by default).
+
+Domain hooks:
+
+| Hook module | Domain | Typical refresh |
+|-------------|--------|-----------------|
+| `use-credentials.ts` | credentials + related mutations | ~30s poll |
+| `use-client-keys.ts` | client keys | ~30s |
+| `use-groups.ts` | groups | ~15s |
+| `use-stats.ts` | overview / series / breakdowns | ~30s + keepPreviousData |
+| `use-traces.ts` | traces | ~30s when enabled |
+| `use-update-check.ts` | binary/image update | on demand |
+
+Mutations should `invalidateQueries` for affected domains. Group rename/delete invalidates groups **and** credentials **and** client-keys (cascade).
+
+Local UI state: React `useState` for dialogs, selection, filters.  
+Persisted UI prefs: `storage.ts` (`credentialView`, page size, api key).
+
+---
+
+## Types
+
+`types/api.ts` is the frontend contract mirror of admin DTOs. When backend admin JSON changes:
+
+1. Update Rust types in `src/admin/types.rs` (or related)
+2. Update `admin-ui/src/types/api.ts`
+3. Adjust hooks/components
+
+Keep camelCase field names aligned with serde rename on the backend.
+
+---
+
+## Anti-patterns
+
+- Fetching with raw admin key in query strings
+- Duplicating list endpoints without shared query keys
+- Ignoring mutation invalidation (stale credential cards)
+- Using EventSource for batch-import POST streams
