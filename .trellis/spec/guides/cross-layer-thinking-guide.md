@@ -37,10 +37,20 @@ or:
 ```
 POST /v1/messages + sk-key
   → KeyContext.group
+  → apply_model_mapping (optional source→target; not /v1/models)
   → convert_request
   → acquire_context(model, group)
   → stream events → SSE
   → UsageRecord + TraceStore
+```
+
+or:
+
+```
+Admin UI 模型映射 → PUT/POST /api/admin/model-mappings
+  → ModelMappingManager → model_mappings.json
+  → shared Arc with AppState
+  → next client request rewrites model
 ```
 
 ### 2. Contracts at each hop

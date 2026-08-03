@@ -80,7 +80,27 @@ Triggered when **no available credential** remains for the request scope.
 - State persisted on credential fields (`self_heal_*`)
 - Config: `/api/admin/config/self-heal`
 
+**Acquire budget after heal**: entry `available==0` may set `max_attempts=1`; if `try_self_heal` revives accounts, **recompute** via `acquire_max_attempts` (group-scoped available count). Do not keep the pre-heal budget of 1.
+
 Do not “simplify” by wiping all disabled flags on a timer.
+
+---
+
+## Retry policy & endpoint fallback
+
+- `RetryMode` / `RetryPolicy` (config + Admin `GET|PUT /config/retry-policy`): validate → 400, persist IO → 500.
+- Acquire attempt cap: roughly `available * 3` with hard ceiling (e.g. 6); Failover ordinary 429 does **not** switch credential by default (account throttle path still cooldown).
+- `ide` ↔ `runtime`/`cli` `fallback_chain` on endpoint selection when primary shape fails (see provider + endpoint modules).
+- MCP path: call `report_rate_limited` only when cooldown `> Duration::ZERO`.
+
+---
+
+## Pin credential test（测试响应）
+
+- API: `POST /api/admin/credentials/{id}/test` with optional `{ model }`
+- Provider: `test_credential_response` / `acquire_context_for_id` — pin one credential, ~90s timeout, origin `AI_EDITOR`
+- Response (camelCase): `success`, `latencyMs`, `httpStatus?`, `endpoint?`, `responseSnippet?`, `error?`
+- Admin UI: credential card + batch menu「测试响应」→ `CredentialResponseTestDialog` (sequential pin tests)
 
 ---
 

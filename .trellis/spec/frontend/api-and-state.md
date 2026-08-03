@@ -40,9 +40,16 @@ Domain hooks:
 | `use-credentials.ts` | credentials + related mutations | ~30s poll |
 | `use-client-keys.ts` | client keys | ~30s |
 | `use-groups.ts` | groups | ~15s |
+| `use-model-mappings.ts` | request-time model rewrite table | staleTime ~5s |
 | `use-stats.ts` | overview / series / breakdowns | ~30s + keepPreviousData |
 | `use-traces.ts` | traces | ~30s when enabled |
 | `use-update-check.ts` | binary/image update | on demand |
+
+### 测试响应 / 模型映射 UI
+
+- Pin test client: `api/credentials.ts` `testCredentialResponse(id, { model? })` timeout **100000** (server ~90s).
+- Dialog: `credential-response-test-dialog.tsx`; entry from `credential-card` menu + dashboard batch「测试响应」.
+- Model mappings: `api/model-mappings.ts` + topbar `ModelMappingsDialog`（与「可用模型」不同入口）。
 
 Mutations should `invalidateQueries` for affected domains. Group rename/delete invalidates groups **and** credentials **and** client-keys (cascade).
 

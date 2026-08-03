@@ -65,7 +65,9 @@ Implement `IntoResponse` / `into_http_response` patterns already in `src/admin/e
 | 524 gateway timeout | no retry |
 | Network errors | retry without disabling credential |
 
-Constants: `MAX_RETRIES_PER_CREDENTIAL = 3`, `MAX_TOTAL_RETRIES = 4` (budget is intentionally tight).
+Constants: `MAX_RETRIES_PER_CREDENTIAL = 3`, `MAX_TOTAL_RETRIES = 4` (budget is intentionally tight).  
+Runtime `RetryPolicy` may refine mode; do not “fix” 429 with unbounded retries.  
+Admin `set_retry_policy`: validation errors → **400**; persist failures → **500** (do not collapse both to 400).
 
 When adding a new upstream failure class:
 

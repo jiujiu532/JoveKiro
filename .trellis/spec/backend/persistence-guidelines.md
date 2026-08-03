@@ -16,6 +16,7 @@ All paths are relative to the credentials directory (`MultiTokenManager::cache_d
 | `credentials.json` | `src/kiro/model/credentials.rs` | Single object or array; multi-format writes back array |
 | `client_api_keys.json` | `src/admin/client_keys.rs` | **Plaintext** keys by design |
 | `groups.json` | `src/admin/groups.rs` | First-class group registry |
+| `model_mappings.json` | `src/admin/model_mapping.rs` | Request-time model rewrite; **empty default** (no seed) |
 | `proxy_pool.json` | `src/admin/proxy_pool.rs` | Proxy entries + health |
 | `kiro_stats.json` | `token_manager` | Coarse success/fail counts; debounced |
 | `usage_log.YYYY-MM-DD.jsonl` | `src/admin/usage_stats.rs` | Append-only request usage |

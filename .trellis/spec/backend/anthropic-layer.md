@@ -44,14 +44,19 @@ System key id=0 is synced from `config.apiKey` at startup — do not invent a se
 ## Conversion pipeline
 
 1. **In**: `MessagesRequest` (`types.rs`)
-2. **Map**: `converter::convert_request_with_mode`  
+2. **Model mapping (request-time)**: `apply_model_mapping` in `post_messages` / `post_messages_cc`  
+   - Uses shared `AppState.model_mappings` (`ModelMappingManager`)  
+   - Source names are **not** listed in `/v1/models`  
+   - Distinct from `custom_models` / converter `map_model`  
+   - Details: [model-mapping.md](./model-mapping.md)
+3. **Map**: `converter::convert_request_with_mode`  
    - model map / custom models / passthrough  
    - tool pairing, name shortening, Claude Code tool compatibility (`ToolCompatibilityMode`)  
    - images via `image_resize`  
    - thinking / effort → optional additional fields  
-3. **Call**: `KiroProvider` with serialized body + group  
-4. **Out stream**: `stream.rs` maps Kiro events → Anthropic SSE  
-5. **OpenAI**: `openai.rs` / `responses.rs` translate to/from Anthropic shapes; often force non-stream upstream then synthesize client SSE
+4. **Call**: `KiroProvider` with serialized body + group  
+5. **Out stream**: `stream.rs` maps Kiro events → Anthropic SSE  
+6. **OpenAI**: `openai.rs` / `responses.rs` translate to/from Anthropic shapes then call `post_messages` (mapping already applied there); often force non-stream upstream then synthesize client SSE
 
 ---
 
