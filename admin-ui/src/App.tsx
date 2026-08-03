@@ -305,7 +305,7 @@ function GithubButton() {
       className="hidden xl:inline-flex"
     >
       <a
-        href="https://github.com/ZyphrZero/kiro.rs"
+        href="https://github.com/jiujiu532/JoveKiro"
         target="_blank"
         rel="noopener noreferrer"
         aria-label="GitHub 仓库"
