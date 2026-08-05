@@ -57,3 +57,25 @@
 ### Status
 
 [OK] **Completed**
+
+
+## Session 3: 账号治理安全热修与 0.5.1 发布
+
+**Date**: 2026-08-05
+**Task**: 账号治理安全热修与 0.5.1 发布
+**Branch**: `main`
+
+### Summary
+
+完成 C1-C3/M1-M2 安全热修并提交 f77bba1；版本升至 0.5.1，更新 CHANGELOG 与中英文 README；归档 governance-safety-hotfix，准备 push 与 v0.5.1 release。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `f77bba1` | (see git log) |
+| `ea0993a` | (see git log) |
+
+### Status
+
+[OK] **Completed**
