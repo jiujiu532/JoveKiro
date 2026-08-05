@@ -2128,12 +2128,12 @@ impl AdminService {
             )));
         }
 
-        let batch_credentials: HashMap<u64, (String, bool)> = self
+        let batch_credentials: HashMap<u64, (String, bool, Option<String>)> = self
             .get_all_credentials()
             .credentials
             .into_iter()
             .filter(|c| c.import_batch_id.as_deref() == Some(batch_id))
-            .map(|c| (c.id, (c.lifecycle, c.disabled)))
+            .map(|c| (c.id, (c.lifecycle, c.disabled, c.disabled_reason)))
             .collect();
         let batch_ids: Vec<u64> = batch_credentials.keys().copied().collect();
 
@@ -2160,7 +2160,7 @@ impl AdminService {
                 "purge" => {
                     let is_recycled = batch_credentials
                         .get(&id)
-                        .map(|(lifecycle, _)| lifecycle != "active")
+                        .map(|(lifecycle, _, _)| lifecycle != "active")
                         .unwrap_or(false);
                     if is_recycled {
                         self.purge_credential(id)
@@ -2172,17 +2172,26 @@ impl AdminService {
                     }
                 },
                 "disable" => self.set_disabled(id, true),
-                "restore" => {
-                    let is_manual_disabled = batch_credentials
-                        .get(&id)
-                        .map(|(lifecycle, disabled)| lifecycle == "active" && *disabled)
-                        .unwrap_or(false);
-                    if is_manual_disabled {
+                "restore" => match batch_credentials.get(&id) {
+                    Some((lifecycle, _, _)) if lifecycle != "active" => self.restore_credential(id),
+                    Some((_, true, disabled_reason))
+                        if disabled_reason.as_deref() == Some("Manual") =>
+                    {
                         self.set_disabled(id, false)
-                    } else {
-                        self.restore_credential(id)
                     }
-                }
+                    Some((_, true, disabled_reason)) => {
+                        Err(AdminServiceError::InvalidCredential(format!(
+                            "凭据 #{} 为系统禁用({})，批次 restore 仅允许 Manual 禁用账号",
+                            id,
+                            disabled_reason.as_deref().unwrap_or("未知原因")
+                        )))
+                    }
+                    Some(_) => Err(AdminServiceError::InvalidCredential(format!(
+                        "凭据 #{} 已处于 active 且未禁用，无需 restore",
+                        id
+                    ))),
+                    None => Err(AdminServiceError::NotFound { id }),
+                },
                 _ => unreachable!(),
             };
             match result {
@@ -4587,6 +4596,65 @@ mod tests {
             .unwrap();
         assert_eq!(report.quarantined, 2);
         assert_eq!(report.stopped_reason.as_deref(), Some("max_actions"));
+    }
+
+    #[test]
+    fn dispose_import_batch_restore_only_enables_manual_or_recycle() {
+        use crate::kiro::model::credentials::CredentialLifecycle;
+
+        let mut manual = KiroCredentials::default();
+        manual.refresh_token = Some("rt-batch-manual".into());
+        manual.disabled = true;
+        manual.disabled_reason = Some("Manual".into());
+        manual.import_batch_id = Some("batch-restore".into());
+
+        let mut suspended = KiroCredentials::default();
+        suspended.refresh_token = Some("rt-batch-suspended".into());
+        suspended.disabled = true;
+        suspended.disabled_reason = Some("Suspended".into());
+        suspended.import_batch_id = Some("batch-restore".into());
+        suspended.priority = 1;
+
+        let mut trash = KiroCredentials::default();
+        trash.refresh_token = Some("rt-batch-trash".into());
+        trash.disabled = true;
+        trash.disabled_reason = Some("Suspended".into());
+        trash.lifecycle = CredentialLifecycle::Trash;
+        trash.quarantined_at = Some("2026-01-01T00:00:00Z".into());
+        trash.purge_after = Some("2026-01-08T00:00:00Z".into());
+        trash.import_batch_id = Some("batch-restore".into());
+        trash.priority = 2;
+
+        let service = make_service_with_creds(vec![manual, suspended, trash]);
+        let batch_id = "batch-restore".to_string();
+        service
+            .import_batches
+            .start_batch(batch_id.clone(), Some("restore".into()), 3);
+
+        let response = service
+            .dispose_import_batch(
+                &batch_id,
+                BatchDisposeRequest {
+                    action: "restore".into(),
+                    ids: None,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(response.acted, 2);
+        assert_eq!(response.failed, 1);
+        assert_eq!(response.errors.unwrap()[0].id, 2);
+
+        let credentials = service.get_all_credentials().credentials;
+        let manual = credentials.iter().find(|credential| credential.id == 1).unwrap();
+        assert!(!manual.disabled);
+        assert!(manual.disabled_reason.is_none());
+        let suspended = credentials.iter().find(|credential| credential.id == 2).unwrap();
+        assert!(suspended.disabled);
+        assert_eq!(suspended.disabled_reason.as_deref(), Some("Suspended"));
+        let trash = credentials.iter().find(|credential| credential.id == 3).unwrap();
+        assert_eq!(trash.lifecycle, "active");
+        assert!(!trash.disabled);
     }
 
     #[test]

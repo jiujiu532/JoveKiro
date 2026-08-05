@@ -1,0 +1,4 @@
+{"file":".trellis/spec/backend/credential-governance.md","reason":"审查 lifecycle、批次 restore、hygiene 与 import persistence 不变量。"}
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"Rust colocated regression tests 与质量要求。"}
+{"file":".trellis/spec/frontend/api-and-state.md","reason":"检查 dryRun 请求契约、lifecycle 兼容与 query invalidation。"}
+{"file":".trellis/tasks/08-05-recent-changes-deep-review/research/deep-review-report.md","reason":"按已确认 C1-C3/M1-M2 验收，不扩展至重构项。"}

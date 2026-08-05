@@ -58,6 +58,7 @@ importBatchId?: UUID
 - Unknown serialized lifecycle values deserialize as `unknown`, which is **not schedulable**.
 - Any non-`active` lifecycle must also be disabled on load. Scheduling, model discovery, balance/refresh fallbacks, `switch_to_next`, and self-heal must require `lifecycle.is_schedulable()`.
 - `import_batches.json` stores only batch metadata: `batchId`, optional `label`, timestamps, status, and count fields. Credential details derive from `credentials.json`; no token/secret is written into batch metadata or audit records.
+- `ImportBatchManager` serializes same-process snapshot/write/replace operations. It writes a unique same-directory tmp and replaces through a recoverable `.bak` path on platforms where rename cannot overwrite; startup restores a backup if the target is absent. This is **not** a cross-process lock guarantee.
 
 #### Probe classification and P0 response
 
@@ -149,6 +150,8 @@ A batch import creates a UUID. SSE item events and the final summary include `ba
 | `DELETE /credentials/{id}/purge` on active | 400; use ordinary delete or quarantine first |
 | purge on quarantine/trash | manager removes credential and cascades balance/trace cleanup |
 | restore on active+Manual-disabled batch member | enable it using `set_disabled(false)` |
+| restore on active+system-disabled batch member | per-item batch error; preserve the system `disabled_reason` and do not enable |
+| repeated `set_disabled(true)` on a system-disabled member | retain its system reason; write `Manual` only when manually disabling an enabled / unclassified member |
 | restore on quarantine/trash batch member | use `restore_credential` |
 | batch ID not in `import_batches.json` | 404 `ResourceNotFound` |
 | invalid hygiene interval/retention/action limits | 400 `InvalidCredential` |
@@ -177,7 +180,8 @@ Colocate Rust tests with implementation:
 - Social and IdC re-login reject trash before token mutation;
 - file token reload and force refresh keep non-active entries disabled;
 - hygiene defaults, Manual protection, dry-run no mutation, max actions, hot retention, and `available=0` suspended quarantine;
-- batch missing ID is 404; batch disable then restore enables Manual-disabled entries; purge refuses active entries.
+- batch missing ID is 404; batch disable then restore enables Manual-disabled entries, preserves system-disabled entries, and purge refuses active entries.
+- import batch concurrent start/finalize reloads retain every batch and final status; overwrite leaves valid JSON with no tmp/bak residue.
 
 Frontend verification is `cd admin-ui && bun run build`, then manual API exercise. Mutations must invalidate `['credentials']`, `['credentials-trash']`, `['credentialHygieneConfig']`, and/or `['import-batches']` as appropriate.
 

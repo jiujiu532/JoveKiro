@@ -65,6 +65,8 @@ Governance UI lives in `types/governance.ts`, `api/governance.ts`, `hooks/use-go
 - Queries: `['credentials-trash']`, `['credentialHygieneConfig']`, `['import-batches']`, and `['import-batches', batchId]`.
 - Hygiene reports must read `credentialId`/`label` and calculate an absent `acted` count from `quarantined + purged` for compatibility.
 - Restore/purge/real hygiene/batch disposal must invalidate affected credentials, trash, and batches. Topbar refresh must include governance keys.
+- A hygiene confirmation and its request body must use the same explicit `dryRun` value; an empty run request intentionally delegates to server configuration and is not valid when the UI confirms a specific mode.
+- Main-list bulk ordinary delete may target only `disabled && (lifecycle ?? 'active') === 'active'`; recycle / unknown-lifecycle entries stay for governance restore or purge.
 - `404`/`501` can mean an older backend lacks the governance route; do not label real 5xx/network incidents as “API not deployed”.
 - Permanent delete and real hygiene/batch operations need the shared confirmation dialog; `purge` applies to recycle entries, while P0 test-result delete is an explicitly confirmed ordinary delete.
 

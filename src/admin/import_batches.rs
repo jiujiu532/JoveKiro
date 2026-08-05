@@ -6,6 +6,9 @@ use chrono::Utc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static PERSIST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// 默认文件名（相对 credentials 目录）
 pub const IMPORT_BATCHES_FILE: &str = "import_batches.json";
@@ -83,11 +86,25 @@ impl ImportBatchRecord {
 /// 导入批次注册表
 pub struct ImportBatchManager {
     batches: Mutex<Vec<ImportBatchRecord>>,
+    /// 串行化快照和磁盘替换，避免旧快照覆盖后来的批次写入。
+    persist_lock: Mutex<()>,
     path: Option<PathBuf>,
 }
 
 impl ImportBatchManager {
     pub fn new(path: Option<PathBuf>) -> Self {
+        if let Some(path) = &path {
+            let backup = path.with_extension("json.bak");
+            if !path.exists() && backup.exists() {
+                if let Err(error) = std::fs::rename(&backup, path) {
+                    tracing::warn!("恢复 import_batches.json 备份失败: {}", error);
+                }
+            } else if path.exists() && backup.exists() {
+                if let Err(error) = std::fs::remove_file(&backup) {
+                    tracing::warn!("清理陈旧 import_batches.json 备份失败: {}", error);
+                }
+            }
+        }
         let batches = path
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -95,6 +112,7 @@ impl ImportBatchManager {
             .unwrap_or_default();
         Self {
             batches: Mutex::new(batches),
+            persist_lock: Mutex::new(()),
             path,
         }
     }
@@ -168,19 +186,57 @@ impl ImportBatchManager {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+
+        // 必须先获取写锁再快照，否则较早调用可能在较晚调用后把旧快照写回磁盘。
+        let _persist_guard = self.persist_lock.lock();
         let snapshot = self.batches.lock().clone();
         let json = serde_json::to_string_pretty(&snapshot)?;
-        // 使用唯一临时文件名，降低并发写时 rename 踩踏概率
+        let sequence = PERSIST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!(
-            "json.tmp.{}",
-            std::process::id()
+            "json.tmp.{}.{}",
+            std::process::id(),
+            sequence
         ));
-        std::fs::write(&tmp, json)?;
-        // Windows 上目标存在时 rename 可能失败：先删旧再 rename
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+        let backup = path.with_extension("json.bak");
+
+        if let Err(error) = std::fs::write(&tmp, json) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error.into());
         }
-        std::fs::rename(&tmp, path)?;
+        if !path.exists() {
+            if let Err(error) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(error.into());
+            }
+            return Ok(());
+        }
+
+        // 上次进程在新文件落位后崩溃时可能留下 backup；目标仍存在时可安全清理。
+        if backup.exists() {
+            if let Err(error) = std::fs::remove_file(&backup) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(error.into());
+            }
+        }
+        if let Err(error) = std::fs::rename(path, &backup) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error.into());
+        }
+        if let Err(error) = std::fs::rename(&tmp, path) {
+            let restore_result = std::fs::rename(&backup, path);
+            let _ = std::fs::remove_file(&tmp);
+            if let Err(restore_error) = restore_result {
+                return Err(anyhow::anyhow!(
+                    "替换 import_batches.json 失败: {}; 恢复备份失败: {}",
+                    error,
+                    restore_error
+                ));
+            }
+            return Err(error.into());
+        }
+        if let Err(error) = std::fs::remove_file(&backup) {
+            tracing::warn!("清理 import_batches.json 备份失败: {}", error);
+        }
         Ok(())
     }
 }
@@ -210,6 +266,72 @@ mod tests {
         assert_eq!(b.duplicate_count, 1);
         assert_eq!(b.status, "completed");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_start_and_finalize_persist_all_batches() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kiro_import_batches_concurrent_{}", stamp));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = default_path_in(&dir);
+        let manager = Arc::new(ImportBatchManager::new(Some(path.clone())));
+
+        let handles: Vec<_> = (0..16)
+            .map(|index| {
+                let manager = Arc::clone(&manager);
+                thread::spawn(move || {
+                    let id = format!("batch-{}", index);
+                    manager.start_batch(id.clone(), None, 1);
+                    manager.finalize_batch(&id, 1, 0, 0, 0, false);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let reloaded = ImportBatchManager::new(Some(path.clone()));
+        let batches = reloaded.list();
+        assert_eq!(batches.len(), 16);
+        assert!(batches.iter().all(|batch| batch.status == "completed"));
+        assert!(serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap())
+            .unwrap()
+            .is_array());
+        let files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(files.iter().all(|name| !name.contains(".tmp.") && !name.ends_with(".bak")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overwrite_existing_file_keeps_json_and_no_backup() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kiro_import_batches_overwrite_{}", stamp));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = default_path_in(&dir);
+        let manager = ImportBatchManager::new(Some(path.clone()));
+
+        manager.start_batch("overwrite".into(), None, 1);
+        manager.finalize_batch("overwrite", 1, 0, 0, 0, false);
+
+        assert!(path.exists());
+        assert!(serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap())
+            .unwrap()
+            .is_array());
+        assert!(!path.with_extension("json.bak").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

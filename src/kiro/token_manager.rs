@@ -3139,8 +3139,8 @@ impl MultiTokenManager {
                     entry.credentials.lifecycle.as_str()
                 );
             }
-            entry.disabled = disabled;
             if !disabled {
+                entry.disabled = false;
                 // 启用时重置失败计数
                 entry.failure_count = 0;
                 entry.refresh_failure_count = 0;
@@ -3149,7 +3149,11 @@ impl MultiTokenManager {
                 entry.rate_limited_until = None;
                 entry.clear_self_heal_streak();
             } else {
-                entry.disabled_reason = Some(DisabledReason::Manual);
+                // 重复手动禁用不能抹掉 Suspended 等系统原因；hygiene 依赖该原因分类。
+                if !entry.disabled || entry.disabled_reason.is_none() || entry.disabled_reason == Some(DisabledReason::Manual) {
+                    entry.disabled_reason = Some(DisabledReason::Manual);
+                }
+                entry.disabled = true;
                 entry.clear_self_heal_streak();
             }
         }
@@ -7134,6 +7138,45 @@ mod tests {
 
         // 但 g2 仍可用
         assert!(manager.acquire_context(None, Some("g2")).await.is_ok());
+    }
+
+    #[test]
+    fn set_disabled_preserves_system_reason_and_marks_manual() {
+        let mut suspended = KiroCredentials::default();
+        suspended.refresh_token = Some("rt-suspended".into());
+        suspended.disabled = true;
+        suspended.disabled_reason = Some("Suspended".into());
+
+        let mut active = KiroCredentials::default();
+        active.refresh_token = Some("rt-active".into());
+
+        let manager = MultiTokenManager::new(
+            Config::default(),
+            vec![suspended, active],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+
+        manager.set_disabled(1, true).unwrap();
+        manager.set_disabled(2, true).unwrap();
+
+        let snapshot = manager.snapshot();
+        assert_eq!(
+            snapshot.entries.iter().find(|entry| entry.id == 1).unwrap().disabled_reason.as_deref(),
+            Some("Suspended")
+        );
+        assert_eq!(
+            snapshot.entries.iter().find(|entry| entry.id == 2).unwrap().disabled_reason.as_deref(),
+            Some("Manual")
+        );
+
+        manager.set_disabled(2, false).unwrap();
+        assert_eq!(
+            manager.snapshot().entries.iter().find(|entry| entry.id == 2).unwrap().disabled_reason,
+            None
+        );
     }
 
     #[test]

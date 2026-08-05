@@ -111,22 +111,20 @@ export function CredentialHygienePanel() {
   }
 
   const handleRun = async (forceDryRun: boolean) => {
+    const effectiveDryRun = forceDryRun || draft.dryRun
     if (!forceDryRun) {
-      const configDryRun = draft.dryRun
       const ok = await confirm({
-        title: configDryRun ? '按当前配置执行 dry-run？' : '执行真实卫生任务？',
-        description: configDryRun
+        title: effectiveDryRun ? '按当前配置执行 dry-run？' : '执行真实卫生任务？',
+        description: effectiveDryRun
           ? '当前配置为 dry-run，只生成报告，不会修改凭据。Manual 账号不会被自动清理。'
           : '将按当前配置隔离 / 到期 purge，不可静默撤销。Manual 账号不会被自动清理。建议先 dry-run。',
-        confirmText: configDryRun ? '执行 dry-run' : '真实执行',
-        destructive: !configDryRun,
+        confirmText: effectiveDryRun ? '执行 dry-run' : '真实执行',
+        destructive: !effectiveDryRun,
       })
       if (!ok) return
     }
     try {
-      const res = await runHygiene.mutateAsync(
-        forceDryRun ? { dryRun: true } : {},
-      )
+      const res = await runHygiene.mutateAsync({ dryRun: effectiveDryRun })
       setLastRun(res)
       const acted = hygieneActedCount(res)
       toast.success(
