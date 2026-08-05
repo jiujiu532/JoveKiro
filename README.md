@@ -9,7 +9,7 @@ JoveKiro 是用 Rust 编写的 **Anthropic Messages / OpenAI Chat Completions & 
 与 AWS、Kiro、Amazon Q、Anthropic 等官方实体无关；仅供研究与自用。
 
 仓库：<https://github.com/jiujiu532/JoveKiro>  
-当前版本：**v0.5.0**（本 fork 版本线从 0.5.0 起算）
+当前版本：**v0.5.1**（本 fork 版本线从 0.5.0 起算）
 
 ---
 
@@ -18,6 +18,7 @@ JoveKiro 是用 Rust 编写的 **Anthropic Messages / OpenAI Chat Completions & 
 - **协议兼容**：`/v1/messages`、`/v1/models`、`/v1/chat/completions`、`/v1/responses`、Claude Code `/cc/v1/*`
 - **多凭据池**：OAuth / Social / IdC / API Key 等；自动刷新、优先级或均衡调度、故障转移与自愈
 - **分组隔离**：客户端 Key 的 `group` 只调度匹配的上游账号
+- **账号治理**：生命周期（active / quarantine / trash）、回收站、hygiene 扫描、导入批次处置
 - **模型映射**：请求时把源模型名（如 `gpt-5.5`）改写为目标模型；源名不进 `/v1/models`；默认空表
 - **测试响应**：Admin 对单账号 pin 测真实 hello 请求
 - **可观测**：用量 JSONL、SQLite `traces.db`、Admin 概览与失败统计
@@ -39,7 +40,7 @@ docker compose up -d
 指定版本：
 
 ```bash
-KIRO_RS_IMAGE=ghcr.io/jiujiu532/jovekiro:0.5.0 docker compose up -d
+KIRO_RS_IMAGE=ghcr.io/jiujiu532/jovekiro:0.5.1 docker compose up -d
 ```
 
 ### 本地二进制
@@ -122,9 +123,10 @@ curl http://127.0.0.1:8990/v1/chat/completions \
 
 浏览器打开 `http://<host>:<port>/admin`，使用 `adminApiKey` 登录。
 
-- 概览 / 凭据 / 客户端 Key / 分组 / 请求日志  
+- 概览 / 凭据 / 客户端 Key / 分组 / 请求日志 / **账号治理**  
 - 顶栏：负载均衡、可用模型、**模型映射**、在线更新  
-- 凭据：验活、**测试响应**、代理、优先级、禁用与重登
+- 凭据：验活、**测试响应**、代理、优先级、禁用与重登  
+- 治理：回收站 restore/purge、hygiene 配置与执行、导入批次批量处置
 
 在线更新与「检查新版本」读取 **`jiujiu532/JoveKiro`** 的 GitHub Releases（可选配置 GitHub Token 提高 API 限额）。
 

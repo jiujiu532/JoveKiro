@@ -9,7 +9,7 @@ JoveKiro is a Rust proxy that speaks **Anthropic Messages** and **OpenAI Chat Co
 Not affiliated with AWS, Kiro, Amazon Q, or Anthropic. Research and self-hosting only.
 
 Repo: <https://github.com/jiujiu532/JoveKiro>  
-Current version: **v0.5.0** (this fork’s version line starts at 0.5.0)
+Current version: **v0.5.1** (this fork’s version line starts at 0.5.0)
 
 ---
 
@@ -18,6 +18,7 @@ Current version: **v0.5.0** (this fork’s version line starts at 0.5.0)
 - **Protocol compatibility**: `/v1/messages`, `/v1/models`, `/v1/chat/completions`, `/v1/responses`, Claude Code `/cc/v1/*`
 - **Credential pool**: OAuth / Social / IdC / API keys; refresh, priority or balanced scheduling, failover and self-heal
 - **Group isolation**: a client key’s `group` only schedules matching upstream accounts
+- **Account governance**: lifecycle (`active` / `quarantine` / `trash`), recycle bin, hygiene scans, import-batch disposal
 - **Model mapping**: rewrite request model names at runtime (e.g. `gpt-5.5` → Claude); sources are not listed in `/v1/models`; empty by default
 - **Response test**: Admin pin-test that sends a real hello request on one account
 - **Observability**: usage JSONL, SQLite `traces.db`, overview and failure stats
@@ -39,7 +40,7 @@ Default image: `ghcr.io/jiujiu532/jovekiro:latest`, port **8990**, config volume
 Pin a version:
 
 ```bash
-KIRO_RS_IMAGE=ghcr.io/jiujiu532/jovekiro:0.5.0 docker compose up -d
+KIRO_RS_IMAGE=ghcr.io/jiujiu532/jovekiro:0.5.1 docker compose up -d
 ```
 
 ### Local binary
@@ -120,9 +121,10 @@ Runtime secrets are gitignored — never commit them.
 
 Open `http://<host>:<port>/admin` with `adminApiKey`.
 
-- Overview / credentials / client keys / groups / traces  
+- Overview / credentials / client keys / groups / traces / **account governance**  
 - Top bar: load balancing, available models, **model mappings**, online update  
 - Credentials: verify, **response test**, proxy, priority, disable, re-login  
+- Governance: recycle-bin restore/purge, hygiene config/run, import-batch bulk dispose  
 
 Update checks use **`jiujiu532/JoveKiro`** GitHub Releases (optional GitHub token for higher API limits).
 

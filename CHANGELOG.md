@@ -4,6 +4,33 @@ All notable changes to this project are documented in this file. The format
 loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - 2026-08-05
+
+主题：**账号治理闭环 + 安全门禁热修**。在 0.5.0 之上补齐上游凭据生命周期、回收站、hygiene 与导入批次；并堵住批次恢复误启用系统禁用账号、主列表硬删回收站、hygiene dry-run 漂移、禁用原因被覆盖、导入批次元数据并发丢写等问题。
+
+### 新增 — 账号治理
+
+- 凭据生命周期：`active | quarantine | trash | unknown`；非 active 不可调度
+- 回收站：隔离 / 恢复 / 到期 purge（默认保留 7 天）
+- Hygiene：可配置定时/手动扫描（默认关闭、dry-run），支持隔离与清理
+- 导入批次：SSE 批量导入附带 `batchId`，支持按批次 disable / restore / purge
+- Admin UI：治理页（回收站、hygiene、导入批次）
+
+### 修复 — 安全与可靠性门禁
+
+- 批次 `restore` 仅启用 `active + Manual disabled`；系统禁用原因（如 Suspended）保持禁用
+- 重复手动禁用不再覆盖已有系统 `disabled_reason`
+- Hygiene UI 确认语义与请求体 `dryRun` 对齐，避免空 body 交给服务端热配置
+- 主列表「清除已禁用」只删除 lifecycle 为 active 的禁用项，不硬删 trash / quarantine
+- `import_batches.json` 同进程 `persist_lock` + 唯一 tmp + `.bak` 可恢复替换，避免并发丢写与 Windows 删除空窗
+
+### 兼容性
+
+- 新增字段均 `serde(default)`；旧 `credentials.json` / `config.json` 无需迁移
+- 普通 DELETE 语义不变；回收站 purge 仍走专用路由
+
+---
+
 ## [0.5.0] - 2026-08-03
 
 本 fork（[jiujiu532/JoveKiro](https://github.com/jiujiu532/JoveKiro)）版本线从 **0.5.0** 起算（与上游 0.7.x 编号脱钩）。在线更新与 GitHub 链接已指向本仓库。
