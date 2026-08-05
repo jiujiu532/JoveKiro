@@ -7,6 +7,9 @@ export interface CredentialsStatusResponse {
   credentials: CredentialStatusItem[]
 }
 
+/** 账号生命周期（与后端 CredentialLifecycle 对齐；旧数据缺省视为 active） */
+export type CredentialLifecycle = 'active' | 'quarantine' | 'trash'
+
 // 单个凭据状态
 export interface CredentialStatusItem {
   id: number
@@ -38,6 +41,16 @@ export interface CredentialStatusItem {
   groups?: string[]
   /** 账号来源渠道（纯备注） */
   sourceChannel?: string
+  /** 生命周期：active | quarantine | trash；旧后端可能缺字段 */
+  lifecycle?: CredentialLifecycle | string
+  /** 进入隔离/回收站时间（RFC3339） */
+  quarantinedAt?: string
+  /** 到期硬删时间（RFC3339） */
+  purgeAfter?: string
+  /** 隔离原因（无 token） */
+  quarantineReason?: string
+  /** 导入批次 ID */
+  importBatchId?: string
   /** 后端缓存的最近一次余额（5 分钟内） */
   balance?: BalanceResponse
   /** 余额缓存的更新时间（Unix 秒） */
@@ -92,6 +105,29 @@ export interface CredentialResponseTestRequest {
   model?: string
 }
 
+/** 探测结果处置建议（后端统一分类；缺字段时前端按 unknown 展示） */
+export type ProbeDisposition =
+  | 'keep'
+  | 'deleteCandidate'
+  | 'disableCandidate'
+  | 'cooldown'
+  | 'environmentError'
+  | 'unknown'
+
+/** 探测失败/成功原因码（与后端 ProbeReasonCode 对齐） */
+export type ProbeReasonCode =
+  | 'healthy'
+  | 'suspended'
+  | 'invalidRefreshToken'
+  | 'quotaExceeded'
+  | 'tooManyFailures'
+  | 'rateLimited'
+  | 'networkError'
+  | 'timeout'
+  | 'upstream5xx'
+  | 'invalidConfig'
+  | 'unknown'
+
 // 凭据响应测试结果（脱敏，不含 token）
 export interface CredentialResponseTestResponse {
   id: number
@@ -102,6 +138,12 @@ export interface CredentialResponseTestResponse {
   endpoint?: string
   responseSnippet?: string
   error?: string
+  /** 统一处置建议；旧后端可能缺字段 */
+  disposition?: ProbeDisposition
+  /** 原因码；旧后端可能缺字段 */
+  reasonCode?: ProbeReasonCode
+  /** 可读原因说明（中文等） */
+  reasonLabel?: string
 }
 
 // 成功响应

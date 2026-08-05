@@ -411,6 +411,40 @@ pub struct Config {
     #[serde(default = "default_usage_log_retention_days")]
     pub usage_log_retention_days: u32,
 
+    // ---- 凭据自动卫生（Credential Hygiene，默认关闭 + dry-run） ----
+
+    /// 是否启用凭据自动卫生任务（默认 false）
+    #[serde(default)]
+    pub credential_hygiene_enabled: bool,
+
+    /// 卫生任务 dry-run（默认 true：只出报告不改状态）
+    #[serde(default = "default_credential_hygiene_dry_run")]
+    pub credential_hygiene_dry_run: bool,
+
+    /// 卫生巡检间隔秒（默认 3600）
+    #[serde(default = "default_credential_hygiene_interval_secs")]
+    pub credential_hygiene_interval_secs: u64,
+
+    /// 回收站保留天数（默认 7）
+    #[serde(default = "default_credential_hygiene_retention_days")]
+    pub credential_hygiene_retention_days: u32,
+
+    /// 单轮最大动作数（默认 50）
+    #[serde(default = "default_credential_hygiene_max_actions")]
+    pub credential_hygiene_max_actions_per_run: u32,
+
+    /// 最低可用账号数安全阀（默认 1）
+    #[serde(default = "default_credential_hygiene_min_available")]
+    pub credential_hygiene_min_available: u32,
+
+    /// 是否自动隔离 Suspended 账号（默认 true）
+    #[serde(default = "default_credential_hygiene_auto_quarantine_suspended")]
+    pub credential_hygiene_auto_quarantine_suspended: bool,
+
+    /// 是否自动隔离 InvalidRefreshToken（默认 false）
+    #[serde(default)]
+    pub credential_hygiene_auto_quarantine_invalid_refresh_token: bool,
+
     /// 端点特定的配置
     ///
     /// 键为端点名（如 "ide" / "cli"），值为该端点自由定义的参数对象。
@@ -527,6 +561,30 @@ fn default_usage_log_retention_days() -> u32 {
     31
 }
 
+fn default_credential_hygiene_dry_run() -> bool {
+    true
+}
+
+fn default_credential_hygiene_interval_secs() -> u64 {
+    3600
+}
+
+fn default_credential_hygiene_retention_days() -> u32 {
+    7
+}
+
+fn default_credential_hygiene_max_actions() -> u32 {
+    50
+}
+
+fn default_credential_hygiene_min_available() -> u32 {
+    1
+}
+
+fn default_credential_hygiene_auto_quarantine_suspended() -> bool {
+    true
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -569,6 +627,15 @@ impl Default for Config {
             trace_enabled: default_trace_enabled(),
             trace_retention_days: default_trace_retention_days(),
             usage_log_retention_days: default_usage_log_retention_days(),
+            credential_hygiene_enabled: false,
+            credential_hygiene_dry_run: default_credential_hygiene_dry_run(),
+            credential_hygiene_interval_secs: default_credential_hygiene_interval_secs(),
+            credential_hygiene_retention_days: default_credential_hygiene_retention_days(),
+            credential_hygiene_max_actions_per_run: default_credential_hygiene_max_actions(),
+            credential_hygiene_min_available: default_credential_hygiene_min_available(),
+            credential_hygiene_auto_quarantine_suspended:
+                default_credential_hygiene_auto_quarantine_suspended(),
+            credential_hygiene_auto_quarantine_invalid_refresh_token: false,
             endpoints: HashMap::new(),
             custom_models: Vec::new(),
             config_path: None,

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Timelike, Utc};
@@ -29,18 +30,26 @@ use crate::kiro::token_manager::{
 };
 use crate::model::config::{Config, RetryMode, RetryPolicy};
 
+use super::credential_governance::{
+    audit_label, may_auto_quarantine, parse_rfc3339, CredentialHygieneConfig, HygieneActionRecord,
+    HygieneRunReport,
+};
 use super::error::AdminServiceError;
+use super::import_batches::ImportBatchManager;
 use super::proxy_pool::{GetUrlResult, ProxyPoolManager};
 use super::types::{
     AccountThrottleConfigResponse, AddCredentialRequest, AddCredentialResponse, AssignProxyRequest,
     AssignRoundRobinResponse, AvailableModelItem, AvailableModelsResponse, BalanceResponse,
-    BatchAddProxyRequest, BatchImportEvent, CheckRateLimitRequest, CredentialResponseTestResponse,
-    CredentialStatusItem, CredentialsExportResponse, CredentialsStatusResponse,
-    EnableOverageAllResult, ExportedAccount, ExportedCredentials, GitHubRateLimitInfo,
-    ImageUpdateResponse, LoadBalancingModeResponse, LogGovernanceConfigResponse,
-    ModelSelectionMode, ModelTestRequest, ModelTestResponse, PollIdcLoginResponse,
-    ProxyCheckAllResponse, ProxyCheckResponse, ProxyPoolEntry, ProxyPoolResponse,
-    QuotaExceededResult, RetryPolicyResponse, SelfHealConfigResponse, SetAccountThrottleConfigRequest,
+    BatchAddProxyRequest, BatchDisposeErrorItem, BatchDisposeRequest, BatchDisposeResponse,
+    BatchImportEvent, CheckRateLimitRequest, CredentialHygieneConfigResponse,
+    CredentialResponseTestResponse, CredentialStatusItem, CredentialTrashListResponse,
+    CredentialsExportResponse, CredentialsStatusResponse, EnableOverageAllResult, ExportedAccount,
+    ExportedCredentials, GitHubRateLimitInfo, HygieneRunRequest, ImageUpdateResponse,
+    ImportBatchCredentialItem, ImportBatchDetailResponse, ImportBatchItem, ImportBatchesResponse,
+    LoadBalancingModeResponse, LogGovernanceConfigResponse, ModelSelectionMode, ModelTestRequest,
+    ModelTestResponse, PollIdcLoginResponse, ProxyCheckAllResponse, ProxyCheckResponse,
+    ProxyPoolEntry, ProxyPoolResponse, QuotaExceededResult, RetryPolicyResponse,
+    SelfHealConfigResponse, SetAccountThrottleConfigRequest, SetCredentialHygieneConfigRequest,
     SetLoadBalancingModeRequest, SetLogGovernanceConfigRequest, SetRetryPolicyRequest,
     SetSelfHealConfigRequest, SetUpdateConfigRequest, StartIdcLoginRequest, StartIdcLoginResponse,
     StartSocialLoginRequest, StartSocialLoginResponse, UpdateCheckInfo, UpdateConfigResponse,
@@ -161,8 +170,15 @@ impl ImportItemResult {
             subscription: self.balance.and_then(|b| b.subscription_title),
             error: self.error,
             rolled_back: if self.rolled_back { Some(true) } else { None },
+            batch_id: None,
             summary: None,
         }
+    }
+
+    pub fn into_event_with_batch(self, index: usize, batch_id: &str) -> BatchImportEvent {
+        let mut event = self.into_event(index);
+        event.batch_id = Some(batch_id.to_string());
+        event
     }
 }
 
@@ -222,6 +238,12 @@ pub struct AdminService {
     known_endpoints: HashSet<String>,
     /// 代理 IP 池管理器
     proxy_pool: ProxyPoolManager,
+    /// 导入批次元数据（import_batches.json）
+    import_batches: ImportBatchManager,
+    /// 运行时卫生配置（与 config.json 字段同步）
+    hygiene_config: Mutex<CredentialHygieneConfig>,
+    /// 卫生任务防重入
+    hygiene_running: AtomicBool,
     /// 在线镜像更新运行时配置
     update_config: Mutex<RuntimeUpdateConfig>,
     /// 最近一次"检查更新"结果（带 TTL，用于减少 GitHub API 调用）
@@ -550,7 +572,11 @@ impl AdminService {
             .map(|d| d.join("kiro_balance_cache.json"));
 
         let proxy_pool_path = token_manager.cache_dir().map(|d| d.join("proxy_pool.json"));
+        let import_batches_path = token_manager
+            .cache_dir()
+            .map(|d| d.join(super::import_batches::IMPORT_BATCHES_FILE));
         let token_manager_tls_backend = token_manager.config().tls_backend;
+        let hygiene_config = CredentialHygieneConfig::from_config_fields(token_manager.config());
 
         let balance_cache = Self::load_balance_cache_from(&cache_path);
         let update_config = RuntimeUpdateConfig::from_config(token_manager.config());
@@ -562,6 +588,9 @@ impl AdminService {
             cache_path,
             known_endpoints: known_endpoints.into_iter().collect(),
             proxy_pool: ProxyPoolManager::new(proxy_pool_path, token_manager_tls_backend),
+            import_batches: ImportBatchManager::new(import_batches_path),
+            hygiene_config: Mutex::new(hygiene_config),
+            hygiene_running: AtomicBool::new(false),
             update_config: Mutex::new(update_config),
             update_check_cache: Mutex::new(None),
             idc_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -660,6 +689,11 @@ impl AdminService {
                     endpoint: entry.endpoint.unwrap_or_else(|| default_endpoint.clone()),
                     groups: entry.groups,
                     source_channel: entry.source_channel,
+                    lifecycle: entry.lifecycle,
+                    quarantined_at: entry.quarantined_at,
+                    purge_after: entry.purge_after,
+                    quarantine_reason: entry.quarantine_reason,
+                    import_batch_id: entry.import_batch_id,
                     balance,
                     balance_updated_at,
                 }
@@ -1014,11 +1048,16 @@ impl AdminService {
     }
 
     /// 使用指定凭据发送一次 hello，验证模型响应和耗时（不走负载均衡）。
+    ///
+    /// 超时 / 上游 / 账号级失败优先返回 `success=false` + 统一分类字段，
+    /// 避免整请求 502 导致前端结果行无法处置；仅「凭据不存在」等硬错误走 Err。
     pub async fn test_credential_response(
         &self,
         id: u64,
         model: Option<String>,
     ) -> Result<CredentialResponseTestResponse, AdminServiceError> {
+        use super::credential_governance::{classify_probe_result, ProbeClassifyInput};
+
         let model = model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty())
@@ -1029,24 +1068,78 @@ impl AdminService {
         let provider = self.kiro_provider.as_ref().ok_or_else(|| {
             AdminServiceError::InternalError("KiroProvider 未初始化，无法测试响应".to_string())
         })?;
+
+        let started = std::time::Instant::now();
         // 与 /models/test 对齐：90s 超时，避免上游挂起拖死 Admin 请求
-        let result = tokio::time::timeout(
+        let timed = tokio::time::timeout(
             std::time::Duration::from_secs(90),
             provider.test_credential_response(id, &model),
         )
-        .await
-        .map_err(|_| AdminServiceError::UpstreamError("凭据响应测试超时".to_string()))?
-        .map_err(|e| self.classify_balance_error(e, id))?;
+        .await;
+
+        let (success, latency_ms, http_status, endpoint, response_snippet, error, model_out) =
+            match timed {
+                Err(_) => (
+                    false,
+                    started.elapsed().as_millis() as u64,
+                    None,
+                    None,
+                    None,
+                    Some("凭据响应测试超时".to_string()),
+                    model.clone(),
+                ),
+                Ok(Err(e)) => {
+                    // 先保留原始错误文本供分类（AdminServiceError Display 会吞掉上游细节）
+                    let raw_msg = e.to_string();
+                    let classified = self.classify_balance_error(e, id);
+                    match classified {
+                        AdminServiceError::NotFound { id } => {
+                            return Err(AdminServiceError::NotFound { id });
+                        }
+                        _ => {
+                            // 上游/禁用/网络等：以结果行返回，供 UI 分类与处置
+                            (
+                                false,
+                                started.elapsed().as_millis() as u64,
+                                None,
+                                None,
+                                None,
+                                Some(raw_msg),
+                                model.clone(),
+                            )
+                        }
+                    }
+                }
+                Ok(Ok(result)) => (
+                    result.success,
+                    result.latency_ms,
+                    result.http_status,
+                    result.endpoint,
+                    result.response_snippet,
+                    result.error,
+                    result.model,
+                ),
+            };
+
+        let classification = classify_probe_result(&ProbeClassifyInput {
+            success,
+            http_status,
+            response_snippet: response_snippet.as_deref(),
+            error: error.as_deref(),
+        });
 
         Ok(CredentialResponseTestResponse {
-            id: result.credential_id,
-            model: result.model,
-            success: result.success,
-            latency_ms: result.latency_ms,
-            http_status: result.http_status,
-            endpoint: result.endpoint,
-            response_snippet: result.response_snippet,
-            error: result.error,
+            id,
+            model: model_out,
+            success,
+            latency_ms,
+            http_status,
+            endpoint,
+            response_snippet,
+            error,
+            disposition: classification.disposition,
+            reason_code: classification.reason_code,
+            reason_label: classification.reason_label,
         })
     }
 
@@ -1225,7 +1318,7 @@ impl AdminService {
         req: AddCredentialRequest,
     ) -> Result<AddCredentialResponse, AdminServiceError> {
         // 默认获取余额（保持单条添加 / 登录路径的既有行为：加完即可见订阅等级）
-        self.add_credential_inner(req, true).await
+        self.add_credential_inner(req, true, None).await
     }
 
     /// 添加凭据的核心实现。
@@ -1234,10 +1327,12 @@ impl AdminService {
     ///   既是"加完即可见"，也作为 API Key 的有效性校验（即"验活"）。
     /// - `fetch_balance = false`：跳过余额拉取，仅落库（"直接导入"路径），
     ///   订阅信息留待首次请求时按需获取。
+    /// - `import_batch_id`：批量导入时写入批次关联（None 表示非批导入）
     async fn add_credential_inner(
         &self,
         req: AddCredentialRequest,
         fetch_balance: bool,
+        import_batch_id: Option<String>,
     ) -> Result<AddCredentialResponse, AdminServiceError> {
         // 校验端点名：未指定则默认合法，指定则必须已注册
         if let Some(ref name) = req.endpoint {
@@ -1331,6 +1426,11 @@ impl AdminService {
             endpoint: req.endpoint,
             groups: req.groups,
             source_channel: req.source_channel,
+            lifecycle: Default::default(),
+            quarantined_at: None,
+            purge_after: None,
+            quarantine_reason: None,
+            import_batch_id,
         };
 
         // 调用 token_manager 添加凭据
@@ -1368,10 +1468,14 @@ impl AdminService {
         &self,
         req: AddCredentialRequest,
         verify: bool,
+        import_batch_id: Option<String>,
     ) -> ImportItemResult {
         // 1. add：去重 / 未知端点 / token 刷新失败在此暴露，未插入即无需回滚。
         //    verify=false 时跳过内部余额拉取。
-        let resp = match self.add_credential_inner(req, verify).await {
+        let resp = match self
+            .add_credential_inner(req, verify, import_batch_id)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 let msg = e.to_string();
@@ -1473,6 +1577,652 @@ impl AdminService {
         }
 
         Ok(())
+    }
+
+    /// 将凭据移入 quarantine/trash（可恢复）
+    pub fn quarantine_credential(
+        &self,
+        id: u64,
+        reason: Option<String>,
+        retention_days: Option<u32>,
+        lifecycle: Option<String>,
+    ) -> Result<(), AdminServiceError> {
+        use crate::kiro::model::credentials::CredentialLifecycle;
+
+        let lifecycle = match lifecycle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("trash") | Some("Trash") => CredentialLifecycle::Trash,
+            Some("quarantine") | Some("Quarantine") => CredentialLifecycle::Quarantine,
+            Some(other) => {
+                return Err(AdminServiceError::InvalidCredential(format!(
+                    "lifecycle 仅支持 trash/quarantine，收到: {}",
+                    other
+                )));
+            }
+        };
+        // 优先请求体 → 运行时 hygiene 热配置 → config 默认
+        let retention = retention_days.unwrap_or_else(|| {
+            self.hygiene_config
+                .lock()
+                .retention_days
+                .max(1)
+        });
+        if !(1..=365).contains(&retention) {
+            return Err(AdminServiceError::InvalidCredential(format!(
+                "retentionDays 必须在 1..=365 内: {}",
+                retention
+            )));
+        }
+
+        self.token_manager
+            .quarantine_credential(id, lifecycle, reason, retention)
+            .map_err(|e| self.classify_error(e, id))?;
+
+        // token_manager.quarantine_credential 已在隔离当前号时切换 current；此处无需重复
+        Ok(())
+    }
+
+    /// 从回收站/隔离区恢复
+    pub fn restore_credential(&self, id: u64) -> Result<(), AdminServiceError> {
+        self.token_manager
+            .restore_credential(id)
+            .map_err(|e| self.classify_error(e, id))
+    }
+
+    /// 明确 purge 硬删除：仅 quarantine/trash；与 batch purge 语义一致。
+    /// active 须先 quarantine，或改走普通 delete。
+    pub fn purge_credential(&self, id: u64) -> Result<(), AdminServiceError> {
+        self.token_manager
+            .purge_credential(id)
+            .map_err(|e| self.classify_error(e, id))?;
+
+        // 与 delete 一致：清理余额缓存与 traces
+        self.invalidate_balance_cache(id);
+        if let Some(trace_store) = &self.trace_store {
+            trace_store.delete_for_credential(id);
+        }
+        Ok(())
+    }
+
+    /// 列出回收站/隔离区凭据
+    pub fn list_trash_credentials(&self) -> CredentialTrashListResponse {
+        let all = self.get_all_credentials();
+        let credentials: Vec<_> = all
+            .credentials
+            .into_iter()
+            .filter(|c| c.lifecycle != "active")
+            .collect();
+        CredentialTrashListResponse {
+            total: credentials.len(),
+            credentials,
+        }
+    }
+
+    // ============ 凭据自动卫生 ============
+
+    /// 读取卫生配置（运行时热配置）
+    pub fn get_credential_hygiene_config(&self) -> CredentialHygieneConfigResponse {
+        self.hygiene_config.lock().clone()
+    }
+
+    /// 更新卫生配置并持久化到 config.json
+    pub fn set_credential_hygiene_config(
+        &self,
+        req: SetCredentialHygieneConfigRequest,
+    ) -> Result<CredentialHygieneConfigResponse, AdminServiceError> {
+        if req.enabled.is_none()
+            && req.dry_run.is_none()
+            && req.interval_secs.is_none()
+            && req.retention_days.is_none()
+            && req.max_actions_per_run.is_none()
+            && req.min_available.is_none()
+            && req.auto_quarantine_suspended.is_none()
+            && req.auto_quarantine_invalid_refresh_token.is_none()
+        {
+            return Err(AdminServiceError::InvalidCredential(
+                "至少提供一个卫生配置字段".to_string(),
+            ));
+        }
+
+        let mut next = self.hygiene_config.lock().clone();
+        if let Some(v) = req.enabled {
+            next.enabled = v;
+        }
+        if let Some(v) = req.dry_run {
+            next.dry_run = v;
+        }
+        if let Some(v) = req.interval_secs {
+            next.interval_secs = v;
+        }
+        if let Some(v) = req.retention_days {
+            next.retention_days = v;
+        }
+        if let Some(v) = req.max_actions_per_run {
+            next.max_actions_per_run = v;
+        }
+        if let Some(v) = req.min_available {
+            next.min_available = v;
+        }
+        if let Some(v) = req.auto_quarantine_suspended {
+            next.auto_quarantine_suspended = v;
+        }
+        if let Some(v) = req.auto_quarantine_invalid_refresh_token {
+            next.auto_quarantine_invalid_refresh_token = v;
+        }
+        next.validate()
+            .map_err(AdminServiceError::InvalidCredential)?;
+
+        // 先持久化；失败则不改热配置。注意 MultiTokenManager::config 是启动时快照，
+        // 不在此回写内存 Config；hygiene 运行时只读 hygiene_config Mutex。
+        self.token_manager
+            .update_config_file(|cfg| next.apply_to_config(cfg))
+            .map_err(|e| AdminServiceError::InternalError(format!("持久化卫生配置失败: {}", e)))?;
+
+        *self.hygiene_config.lock() = next.clone();
+        Ok(next)
+    }
+
+    /// 手动触发一轮卫生任务（可覆盖 dry_run；手动 run 不要求 enabled）
+    pub fn run_credential_hygiene(
+        &self,
+        req: HygieneRunRequest,
+    ) -> Result<HygieneRunReport, AdminServiceError> {
+        let mut config = self.hygiene_config.lock().clone();
+        if let Some(dry) = req.dry_run {
+            config.dry_run = dry;
+        }
+        // 手动触发：即使总开关关闭也允许 dry-run / 执行（便于验收）
+        config.enabled = true;
+        self.execute_hygiene_run(&config, true)
+    }
+
+    /// 后台 tick 入口：开关关闭则跳过；失败只 warn
+    pub fn tick_credential_hygiene(&self) {
+        let config = self.hygiene_config.lock().clone();
+        if !config.enabled {
+            return;
+        }
+        match self.execute_hygiene_run(&config, false) {
+            Ok(report) => {
+                tracing::info!(
+                    dry_run = report.dry_run,
+                    scanned = report.scanned,
+                    quarantined = report.quarantined,
+                    purged = report.purged,
+                    skipped = report.skipped,
+                    stopped = ?report.stopped_reason,
+                    "凭据卫生任务完成"
+                );
+            }
+            Err(e) => {
+                // 防重入等非致命
+                tracing::warn!("凭据卫生任务跳过/失败: {}", e);
+            }
+        }
+    }
+
+    /// 启动卫生后台调度：间隔读热配置；串行防重入；失败不退出主进程
+    pub fn start_credential_hygiene_scheduler(self: &Arc<Self>) {
+        let svc = Arc::clone(self);
+        tokio::spawn(async move {
+            // 启动后稍等，避免与余额/代理检查抢启动
+            tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+            loop {
+                let interval_secs = svc
+                    .hygiene_config
+                    .lock()
+                    .interval_secs
+                    .clamp(60, 86_400 * 7);
+                svc.tick_credential_hygiene();
+                tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+            }
+        });
+    }
+
+    fn execute_hygiene_run(
+        &self,
+        config: &CredentialHygieneConfig,
+        allow_when_disabled: bool,
+    ) -> Result<HygieneRunReport, AdminServiceError> {
+        if !config.enabled && !allow_when_disabled {
+            return Ok(HygieneRunReport {
+                dry_run: config.dry_run,
+                enabled: false,
+                scanned: 0,
+                quarantined: 0,
+                purged: 0,
+                skipped: 0,
+                stopped_reason: Some("disabled".to_string()),
+                actions: vec![],
+            });
+        }
+
+        if self
+            .hygiene_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(AdminServiceError::InvalidCredential(
+                "卫生任务正在执行，请稍后重试".to_string(),
+            ));
+        }
+
+        // 防重入标志必须在任意路径退出时清零
+        struct HygieneRunGuard<'a>(&'a AtomicBool);
+        impl Drop for HygieneRunGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = HygieneRunGuard(&self.hygiene_running);
+        Ok(self.execute_hygiene_run_inner(config))
+    }
+
+    fn execute_hygiene_run_inner(&self, config: &CredentialHygieneConfig) -> HygieneRunReport {
+        let now = Utc::now();
+        let mut report = HygieneRunReport {
+            dry_run: config.dry_run,
+            enabled: config.enabled,
+            scanned: 0,
+            quarantined: 0,
+            purged: 0,
+            skipped: 0,
+            stopped_reason: None,
+            actions: vec![],
+        };
+
+        let snapshot = self.token_manager.snapshot();
+        report.scanned = snapshot.entries.len();
+        let max_actions = config.max_actions_per_run as usize;
+        let min_available = config.min_available as usize;
+
+        // 统计本轮实际计入 max_actions 的动作数（skip 不计入上限）
+        let mut acted = 0usize;
+        let action_limit_reached =
+            |acted: usize, report: &mut HygieneRunReport| -> bool {
+                if acted >= max_actions {
+                    report.stopped_reason = Some("max_actions".to_string());
+                    true
+                } else {
+                    false
+                }
+            };
+
+        // 1) 到期 purge（trash/quarantine 且 purge_after <= now）
+        // 已处于 trash/quarantine 的账号不参与调度，硬删不会降低 available。
+        // min_available 只在「隔离当前仍可能影响可用池」的 quarantine 阶段生效。
+        for entry in &snapshot.entries {
+            if action_limit_reached(acted, &mut report) {
+                break;
+            }
+            if entry.lifecycle == "active" {
+                continue;
+            }
+            let Some(purge_after) = entry.purge_after.as_deref() else {
+                continue;
+            };
+            let Some(due) = parse_rfc3339(purge_after) else {
+                continue;
+            };
+            if due > now {
+                continue;
+            }
+
+            // Manual 永不自动 purge（即便已在 trash：人工保持优先于到期清理）
+            if entry.disabled_reason.as_deref() == Some("Manual") {
+                report.skipped += 1;
+                report.actions.push(HygieneActionRecord {
+                    credential_id: entry.id,
+                    label: audit_label(entry.id, entry.email.as_deref()),
+                    action: "skip".to_string(),
+                    reason_code: "manual".to_string(),
+                    dry_run: config.dry_run,
+                    success: true,
+                    error: Some("Manual 账号不自动 purge".to_string()),
+                    at: now.to_rfc3339(),
+                });
+                continue;
+            }
+
+            if config.dry_run {
+                report.purged += 1;
+                acted += 1;
+                report.actions.push(HygieneActionRecord {
+                    credential_id: entry.id,
+                    label: audit_label(entry.id, entry.email.as_deref()),
+                    action: "purge".to_string(),
+                    reason_code: "expired".to_string(),
+                    dry_run: true,
+                    success: true,
+                    error: None,
+                    at: now.to_rfc3339(),
+                });
+                continue;
+            }
+
+            match self.purge_credential(entry.id) {
+                Ok(()) => {
+                    report.purged += 1;
+                    acted += 1;
+                    report.actions.push(HygieneActionRecord {
+                        credential_id: entry.id,
+                        label: audit_label(entry.id, entry.email.as_deref()),
+                        action: "purge".to_string(),
+                        reason_code: "expired".to_string(),
+                        dry_run: false,
+                        success: true,
+                        error: None,
+                        at: now.to_rfc3339(),
+                    });
+                }
+                Err(e) => {
+                    report.skipped += 1;
+                    report.actions.push(HygieneActionRecord {
+                        credential_id: entry.id,
+                        label: audit_label(entry.id, entry.email.as_deref()),
+                        action: "purge".to_string(),
+                        reason_code: "expired".to_string(),
+                        dry_run: false,
+                        success: false,
+                        error: Some(e.to_string()),
+                        at: now.to_rfc3339(),
+                    });
+                }
+            }
+        }
+
+        if report.stopped_reason.is_some() {
+            self.emit_hygiene_audit(&report);
+            return report;
+        }
+
+        // 2) 自动 quarantine：仅 Suspended /（可选）InvalidRefreshToken；Manual 永不
+        // 重新快照，避免 purge 后状态过期
+        let snapshot = self.token_manager.snapshot();
+        for entry in &snapshot.entries {
+            if action_limit_reached(acted, &mut report) {
+                break;
+            }
+            if entry.lifecycle != "active" {
+                continue;
+            }
+            if !entry.disabled {
+                continue;
+            }
+            let Some(reason_code) =
+                may_auto_quarantine(entry.disabled_reason.as_deref(), config)
+            else {
+                continue;
+            };
+
+            // 本阶段只处理已 disabled 账号：隔离不会降低 available。
+            // min_available 仅在「动作会减少可用池」时生效；否则全池 Suspended
+            // （available=0、默认 min_available=1）会被误拦，永远无法进回收站。
+            // 若未来允许隔离 active 号，应在此用 available.saturating_sub(1) 判断。
+            let _ = min_available;
+
+            if config.dry_run {
+                report.quarantined += 1;
+                acted += 1;
+                report.actions.push(HygieneActionRecord {
+                    credential_id: entry.id,
+                    label: audit_label(entry.id, entry.email.as_deref()),
+                    action: "quarantine".to_string(),
+                    reason_code: reason_code.as_str().to_string(),
+                    dry_run: true,
+                    success: true,
+                    error: None,
+                    at: now.to_rfc3339(),
+                });
+                continue;
+            }
+
+            match self.quarantine_credential(
+                entry.id,
+                Some(reason_code.as_str().to_string()),
+                Some(config.retention_days),
+                Some("trash".to_string()),
+            ) {
+                Ok(()) => {
+                    report.quarantined += 1;
+                    acted += 1;
+                    report.actions.push(HygieneActionRecord {
+                        credential_id: entry.id,
+                        label: audit_label(entry.id, entry.email.as_deref()),
+                        action: "quarantine".to_string(),
+                        reason_code: reason_code.as_str().to_string(),
+                        dry_run: false,
+                        success: true,
+                        error: None,
+                        at: now.to_rfc3339(),
+                    });
+                }
+                Err(e) => {
+                    report.skipped += 1;
+                    report.actions.push(HygieneActionRecord {
+                        credential_id: entry.id,
+                        label: audit_label(entry.id, entry.email.as_deref()),
+                        action: "quarantine".to_string(),
+                        reason_code: reason_code.as_str().to_string(),
+                        dry_run: false,
+                        success: false,
+                        error: Some(e.to_string()),
+                        at: now.to_rfc3339(),
+                    });
+                }
+            }
+        }
+
+        self.emit_hygiene_audit(&report);
+        report
+    }
+
+    /// 审计：仅 id/标签/原因/动作，无 token
+    fn emit_hygiene_audit(&self, report: &HygieneRunReport) {
+        for action in &report.actions {
+            tracing::info!(
+                credential_id = action.credential_id,
+                label = %action.label,
+                action = %action.action,
+                reason = %action.reason_code,
+                dry_run = action.dry_run,
+                success = action.success,
+                "credential_hygiene_action"
+            );
+        }
+    }
+
+    // ============ 导入批次 ============
+
+    pub fn begin_import_batch(&self, label: Option<String>, total: usize) -> String {
+        let batch_id = Uuid::new_v4().to_string();
+        self.import_batches.start_batch(batch_id.clone(), label, total);
+        batch_id
+    }
+
+    pub fn finalize_import_batch(
+        &self,
+        batch_id: &str,
+        success: usize,
+        duplicate: usize,
+        failed: usize,
+        rolled_back: usize,
+        cancelled: bool,
+    ) {
+        self.import_batches.finalize_batch(
+            batch_id,
+            success,
+            duplicate,
+            failed,
+            rolled_back,
+            cancelled,
+        );
+    }
+
+    pub fn list_import_batches(&self) -> ImportBatchesResponse {
+        let batches: Vec<ImportBatchItem> = self
+            .import_batches
+            .list()
+            .into_iter()
+            .map(Self::map_import_batch_item)
+            .collect();
+        ImportBatchesResponse {
+            total: batches.len(),
+            batches,
+        }
+    }
+
+    pub fn get_import_batch(
+        &self,
+        batch_id: &str,
+    ) -> Result<ImportBatchDetailResponse, AdminServiceError> {
+        let batch = self
+            .import_batches
+            .get(batch_id)
+            .map(Self::map_import_batch_item)
+            .ok_or_else(|| AdminServiceError::ResourceNotFound {
+                message: format!("导入批次不存在: {}", batch_id),
+            })?;
+
+        let credentials: Vec<ImportBatchCredentialItem> = self
+            .get_all_credentials()
+            .credentials
+            .into_iter()
+            .filter(|c| c.import_batch_id.as_deref() == Some(batch_id))
+            .map(|c| ImportBatchCredentialItem {
+                id: c.id,
+                email: c.email,
+                disabled: Some(c.disabled),
+                disabled_reason: c.disabled_reason,
+                lifecycle: Some(c.lifecycle),
+                groups: c.groups,
+                source_channel: c.source_channel,
+            })
+            .collect();
+
+        Ok(ImportBatchDetailResponse {
+            batch,
+            credentials,
+        })
+    }
+
+    pub fn dispose_import_batch(
+        &self,
+        batch_id: &str,
+        req: BatchDisposeRequest,
+    ) -> Result<BatchDisposeResponse, AdminServiceError> {
+        // 确保批次存在（即使当前池中已无账号，也允许对空集处置）
+        if self.import_batches.get(batch_id).is_none() {
+            return Err(AdminServiceError::ResourceNotFound {
+                message: format!("导入批次不存在: {}", batch_id),
+            });
+        }
+
+        let action = req.action.trim().to_ascii_lowercase();
+        if !matches!(
+            action.as_str(),
+            "delete" | "disable" | "restore" | "purge"
+        ) {
+            return Err(AdminServiceError::InvalidCredential(format!(
+                "action 仅支持 delete/disable/restore/purge，收到: {}",
+                req.action
+            )));
+        }
+
+        let batch_credentials: HashMap<u64, (String, bool)> = self
+            .get_all_credentials()
+            .credentials
+            .into_iter()
+            .filter(|c| c.import_batch_id.as_deref() == Some(batch_id))
+            .map(|c| (c.id, (c.lifecycle, c.disabled)))
+            .collect();
+        let batch_ids: Vec<u64> = batch_credentials.keys().copied().collect();
+
+        let target_ids: Vec<u64> = match req.ids {
+            Some(ids) if !ids.is_empty() => {
+                let set: HashSet<u64> = batch_ids.into_iter().collect();
+                let mut out = Vec::new();
+                for id in ids {
+                    if set.contains(&id) {
+                        out.push(id);
+                    }
+                }
+                out
+            }
+            _ => batch_ids,
+        };
+
+        let mut acted = 0usize;
+        let mut errors: Vec<BatchDisposeErrorItem> = Vec::new();
+
+        for id in target_ids {
+            let result = match action.as_str() {
+                "delete" => self.delete_credential(id),
+                "purge" => {
+                    let is_recycled = batch_credentials
+                        .get(&id)
+                        .map(|(lifecycle, _)| lifecycle != "active")
+                        .unwrap_or(false);
+                    if is_recycled {
+                        self.purge_credential(id)
+                    } else {
+                        Err(AdminServiceError::InvalidCredential(format!(
+                            "凭据 #{} 仍处于 active，先移入回收站后才能 purge",
+                            id
+                        )))
+                    }
+                },
+                "disable" => self.set_disabled(id, true),
+                "restore" => {
+                    let is_manual_disabled = batch_credentials
+                        .get(&id)
+                        .map(|(lifecycle, disabled)| lifecycle == "active" && *disabled)
+                        .unwrap_or(false);
+                    if is_manual_disabled {
+                        self.set_disabled(id, false)
+                    } else {
+                        self.restore_credential(id)
+                    }
+                }
+                _ => unreachable!(),
+            };
+            match result {
+                Ok(()) => acted += 1,
+                Err(e) => errors.push(BatchDisposeErrorItem {
+                    id,
+                    error: e.to_string(),
+                }),
+            }
+        }
+
+        let failed = errors.len();
+        Ok(BatchDisposeResponse {
+            success: failed == 0,
+            message: format!(
+                "批次 {} 处置完成：成功 {}，失败 {}",
+                batch_id, acted, failed
+            ),
+            acted,
+            failed,
+            errors: if errors.is_empty() {
+                None
+            } else {
+                Some(errors)
+            },
+        })
+    }
+
+    fn map_import_batch_item(rec: super::import_batches::ImportBatchRecord) -> ImportBatchItem {
+        ImportBatchItem {
+            batch_id: rec.batch_id,
+            label: rec.label,
+            created_at: rec.created_at,
+            status: Some(rec.status),
+            success_count: rec.success_count,
+            duplicate_count: rec.duplicate_count,
+            failed_count: rec.failed_count,
+            rolled_back_count: rec.rolled_back_count,
+            total_count: Some(rec.total_count),
+        }
     }
 
     /// 从磁盘加载最新配置并应用更新，再写回磁盘。
@@ -2709,6 +3459,16 @@ impl AdminService {
         let msg = e.to_string();
         if msg.contains("不存在") {
             AdminServiceError::NotFound { id }
+        } else if msg.contains("不在回收站")
+            || msg.contains("请先调用 restore")
+            || msg.contains("lifecycle 仅支持")
+            || msg.contains("quarantine 仅支持")
+            || msg.contains("仅 quarantine/trash 可 purge")
+            || msg.contains("仍处于 active")
+            || msg.contains("配置无效")
+        {
+            // 生命周期/门禁类业务错误 → 400，避免 500
+            AdminServiceError::InvalidCredential(msg)
         } else {
             AdminServiceError::InternalError(msg)
         }
@@ -2732,6 +3492,15 @@ impl AdminService {
 
         // 1b. 凭据已禁用（pin 测 / 余额等指定 id 路径）
         if msg.contains("已禁用") {
+            return AdminServiceError::InvalidCredential(msg);
+        }
+
+        // 1c. 生命周期门禁（pin 测 / force refresh / relogin）
+        if msg.contains("不可用于 pin")
+            || msg.contains("请先调用 restore")
+            || msg.contains("生命周期")
+            || msg.contains("处于 lifecycle")
+        {
             return AdminServiceError::InvalidCredential(msg);
         }
 
@@ -3295,6 +4064,23 @@ impl AdminService {
 
     /// 内部：重新登录完成后更新已有凭据的 Token（禁用→更新→重置→启用）
     fn do_relogin_update(&self, target_id: u64, refresh_token: String) -> anyhow::Result<()> {
+        // 生命周期门禁：非 active 时不得写 refreshToken。
+        // 否则 update 成功后 reset_and_enable 失败会留下半更新（token 已换、仍在 trash）。
+        {
+            let snapshot = self.token_manager.snapshot();
+            let entry = snapshot
+                .entries
+                .iter()
+                .find(|e| e.id == target_id)
+                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", target_id))?;
+            if entry.lifecycle != "active" {
+                anyhow::bail!(
+                    "凭据 #{} 处于 {}，请先调用 restore 恢复后再重新登录",
+                    target_id,
+                    entry.lifecycle
+                );
+            }
+        }
         // 先禁用（update_refresh_token 要求凭据处于禁用状态）
         self.token_manager.set_disabled(target_id, true)?;
         // 更新 refreshToken（同时清空 accessToken 和 expiresAt，系统会在下次使用时自动刷新）
@@ -3311,11 +4097,19 @@ impl AdminService {
         target_id: u64,
         req: StartSocialLoginRequest,
     ) -> Result<StartSocialLoginResponse, AdminServiceError> {
-        // 验证目标凭据存在
+        // 验证目标凭据存在，且非 quarantine/trash（避免 OAuth 完成后半更新）
         {
             let snapshot = self.token_manager.snapshot();
-            if !snapshot.entries.iter().any(|e| e.id == target_id) {
-                return Err(AdminServiceError::NotFound { id: target_id });
+            let entry = snapshot
+                .entries
+                .iter()
+                .find(|e| e.id == target_id)
+                .ok_or(AdminServiceError::NotFound { id: target_id })?;
+            if entry.lifecycle != "active" {
+                return Err(AdminServiceError::InvalidCredential(format!(
+                    "凭据 #{} 处于 {}，请先调用 restore 恢复后再重新登录",
+                    target_id, entry.lifecycle
+                )));
             }
         }
 
@@ -3378,6 +4172,13 @@ impl AdminService {
             .token_manager
             .clone_credential(target_id)
             .ok_or(AdminServiceError::NotFound { id: target_id })?;
+        if !existing_credential.lifecycle.is_schedulable() {
+            return Err(AdminServiceError::InvalidCredential(format!(
+                "凭据 #{} 处于 {}，请先调用 restore 恢复后再重新登录",
+                target_id,
+                existing_credential.lifecycle.as_str()
+            )));
+        }
 
         let proxy = req
             .proxy_url
@@ -3609,5 +4410,284 @@ mod tests {
             "Enterprise"
         );
         assert_eq!(subscription_type_from_title(None), "Free");
+    }
+
+    fn make_service_with_creds(creds: Vec<KiroCredentials>) -> AdminService {
+        let manager = Arc::new(
+            MultiTokenManager::new(Config::default(), creds, None, None, false).unwrap(),
+        );
+        AdminService::new(manager, Vec::new())
+    }
+
+    #[test]
+    fn hygiene_defaults_off_and_dry_run() {
+        let service = make_service_with_creds(vec![]);
+        let cfg = service.get_credential_hygiene_config();
+        assert!(!cfg.enabled);
+        assert!(cfg.dry_run);
+        assert_eq!(cfg.retention_days, 7);
+        assert!(cfg.auto_quarantine_suspended);
+        assert!(!cfg.auto_quarantine_invalid_refresh_token);
+    }
+
+    #[test]
+    fn hygiene_manual_never_auto_quarantine_or_purge() {
+        use crate::kiro::model::credentials::CredentialLifecycle;
+
+        // Manual 禁用 + 已在 trash 且 purge_after 已到期
+        let mut manual = KiroCredentials::default();
+        manual.refresh_token = Some("rt-manual".into());
+        manual.disabled = true;
+        manual.disabled_reason = Some("Manual".into());
+        manual.lifecycle = CredentialLifecycle::Trash;
+        manual.purge_after = Some("2000-01-01T00:00:00Z".into());
+        manual.quarantined_at = Some("2000-01-01T00:00:00Z".into());
+
+        // Suspended 可自动隔离
+        let mut suspended = KiroCredentials::default();
+        suspended.refresh_token = Some("rt-susp".into());
+        suspended.disabled = true;
+        suspended.disabled_reason = Some("Suspended".into());
+        suspended.priority = 1;
+
+        let service = make_service_with_creds(vec![manual, suspended]);
+        // 用热配置强制 dry_run=false + enabled，验证 Manual 不被 purge
+        {
+            let mut cfg = service.hygiene_config.lock();
+            cfg.enabled = true;
+            cfg.dry_run = false;
+            cfg.auto_quarantine_suspended = true;
+            cfg.min_available = 0; // 关闭可用阀，聚焦 Manual 保护
+            cfg.max_actions_per_run = 50;
+        }
+
+        let report = service
+            .run_credential_hygiene(HygieneRunRequest {
+                dry_run: Some(false),
+            })
+            .expect("hygiene run");
+
+        // Manual 到期 trash 应 skip，不 purge
+        assert!(
+            report
+                .actions
+                .iter()
+                .any(|a| a.action == "skip" && a.reason_code == "manual"),
+            "Manual 应被 skip: {:?}",
+            report.actions
+        );
+        // Suspended 应进 quarantine/trash
+        assert!(
+            report.quarantined >= 1,
+            "Suspended 应被 quarantine: {:?}",
+            report
+        );
+
+        // Manual 仍在池中
+        let all = service.get_all_credentials();
+        assert!(
+            all.credentials
+                .iter()
+                .any(|c| c.disabled_reason.as_deref() == Some("Manual")),
+            "Manual 账号不得被 purge"
+        );
+    }
+
+    #[test]
+    fn hygiene_dry_run_does_not_mutate_lifecycle() {
+        let mut suspended = KiroCredentials::default();
+        suspended.refresh_token = Some("rt-susp-dry".into());
+        suspended.disabled = true;
+        suspended.disabled_reason = Some("Suspended".into());
+
+        let service = make_service_with_creds(vec![suspended]);
+        {
+            let mut cfg = service.hygiene_config.lock();
+            cfg.enabled = true;
+            cfg.dry_run = true;
+            cfg.auto_quarantine_suspended = true;
+            cfg.min_available = 0;
+        }
+
+        let report = service
+            .run_credential_hygiene(HygieneRunRequest {
+                dry_run: Some(true),
+            })
+            .unwrap();
+        assert!(report.dry_run);
+        assert!(report.quarantined >= 1);
+
+        let item = &service.get_all_credentials().credentials[0];
+        assert_eq!(item.lifecycle, "active", "dry-run 不得改 lifecycle");
+        assert!(item.quarantined_at.is_none());
+    }
+
+    #[test]
+    fn hygiene_quarantines_when_available_below_min_available() {
+        // 全池 Suspended：available=0，默认 min_available=1 不得阻止隔离已禁用废号
+        let mut suspended = KiroCredentials::default();
+        suspended.refresh_token = Some("rt-susp-min".into());
+        suspended.disabled = true;
+        suspended.disabled_reason = Some("Suspended".into());
+
+        let service = make_service_with_creds(vec![suspended]);
+        {
+            let mut cfg = service.hygiene_config.lock();
+            cfg.enabled = true;
+            cfg.dry_run = false;
+            cfg.auto_quarantine_suspended = true;
+            cfg.min_available = 1;
+            cfg.max_actions_per_run = 50;
+        }
+
+        let report = service
+            .run_credential_hygiene(HygieneRunRequest {
+                dry_run: Some(false),
+            })
+            .expect("hygiene run");
+        assert!(
+            report.quarantined >= 1,
+            "available=0 时仍应隔离 Suspended: {:?}",
+            report
+        );
+        assert_ne!(
+            report.stopped_reason.as_deref(),
+            Some("min_available"),
+            "不得因 min_available 误停: {:?}",
+            report
+        );
+        let item = &service.get_all_credentials().credentials[0];
+        assert_ne!(item.lifecycle, "active");
+    }
+
+    #[test]
+    fn hygiene_max_actions_stops_early() {
+        let mut creds = Vec::new();
+        for i in 0..5 {
+            let mut c = KiroCredentials::default();
+            c.refresh_token = Some(format!("rt-s-{}", i));
+            c.disabled = true;
+            c.disabled_reason = Some("Suspended".into());
+            c.priority = i as u32;
+            creds.push(c);
+        }
+        let service = make_service_with_creds(creds);
+        {
+            let mut cfg = service.hygiene_config.lock();
+            cfg.enabled = true;
+            cfg.dry_run = true;
+            cfg.auto_quarantine_suspended = true;
+            cfg.max_actions_per_run = 2;
+            cfg.min_available = 0;
+        }
+        let report = service
+            .run_credential_hygiene(HygieneRunRequest {
+                dry_run: Some(true),
+            })
+            .unwrap();
+        assert_eq!(report.quarantined, 2);
+        assert_eq!(report.stopped_reason.as_deref(), Some("max_actions"));
+    }
+
+    #[test]
+    fn import_batch_missing_is_404() {
+        let service = make_service_with_creds(vec![]);
+        let err = service.get_import_batch("no-such-batch").unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::NOT_FOUND);
+        assert!(matches!(err, AdminServiceError::ResourceNotFound { .. }));
+    }
+
+    #[test]
+    fn quarantine_uses_hot_hygiene_retention() {
+        let mut c = KiroCredentials::default();
+        c.refresh_token = Some("rt-q".into());
+        let service = make_service_with_creds(vec![c]);
+        {
+            let mut cfg = service.hygiene_config.lock();
+            cfg.retention_days = 3;
+        }
+        service
+            .quarantine_credential(1, Some("test".into()), None, Some("trash".into()))
+            .unwrap();
+        let item = service
+            .get_all_credentials()
+            .credentials
+            .into_iter()
+            .find(|x| x.id == 1)
+            .unwrap();
+        assert_eq!(item.lifecycle, "trash");
+        // purge_after 应约 3 天后
+        let due = super::super::credential_governance::parse_rfc3339(
+            item.purge_after.as_deref().unwrap(),
+        )
+        .unwrap();
+        let delta = due.signed_duration_since(Utc::now()).num_days();
+        assert!((2..=4).contains(&delta), "retention 应约 3 天, got {}", delta);
+    }
+
+    #[test]
+    fn do_relogin_update_rejects_trash_before_token_write() {
+        use crate::kiro::model::credentials::CredentialLifecycle;
+
+        let old_rt = "old-social-refresh-token-".repeat(10);
+        let mut c = KiroCredentials::default();
+        c.refresh_token = Some(old_rt.clone());
+        c.disabled = true;
+        c.disabled_reason = Some("Suspended".into());
+        c.lifecycle = CredentialLifecycle::Trash;
+        c.quarantined_at = Some("2026-01-01T00:00:00Z".into());
+        c.purge_after = Some("2026-01-08T00:00:00Z".into());
+        c.quarantine_reason = Some("suspended".into());
+
+        let service = make_service_with_creds(vec![c]);
+        let new_rt = "new-social-refresh-token-".repeat(10);
+        let err = service
+            .do_relogin_update(1, new_rt)
+            .expect_err("trash social relogin must fail");
+        assert!(
+            err.to_string().contains("请先调用 restore"),
+            "unexpected: {err}"
+        );
+
+        let stored = service
+            .token_manager
+            .clone_credential(1)
+            .expect("credential still present");
+        assert_eq!(stored.lifecycle, CredentialLifecycle::Trash);
+        assert_eq!(stored.refresh_token.as_deref(), Some(old_rt.as_str()));
+        assert!(stored.disabled);
+        assert_eq!(stored.quarantine_reason.as_deref(), Some("suspended"));
+    }
+
+    #[test]
+    fn purge_credential_rejects_active_keeps_trash_ok() {
+        use crate::kiro::model::credentials::CredentialLifecycle;
+
+        let mut active = KiroCredentials::default();
+        active.refresh_token = Some("rt-active".into());
+        let mut trash = KiroCredentials::default();
+        trash.refresh_token = Some("rt-trash".into());
+        trash.disabled = true;
+        trash.lifecycle = CredentialLifecycle::Trash;
+        trash.quarantined_at = Some("2026-01-01T00:00:00Z".into());
+        trash.purge_after = Some("2026-01-08T00:00:00Z".into());
+
+        let service = make_service_with_creds(vec![active, trash]);
+
+        let err = service.purge_credential(1).expect_err("active purge");
+        assert!(
+            matches!(err, AdminServiceError::InvalidCredential(_)),
+            "active purge should be 400-class: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("仅 quarantine/trash 可 purge")
+                || err.to_string().contains("active"),
+            "unexpected: {err}"
+        );
+        assert!(service.token_manager.clone_credential(1).is_some());
+
+        service.purge_credential(2).expect("trash purge");
+        assert!(service.token_manager.clone_credential(2).is_none());
+        assert!(service.token_manager.clone_credential(1).is_some());
     }
 }

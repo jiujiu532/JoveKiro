@@ -53,8 +53,22 @@ Domain hooks:
 
 Mutations should `invalidateQueries` for affected domains. Group rename/delete invalidates groups **and** credentials **and** client-keys (cascade).
 
-Local UI state: React `useState` for dialogs, selection, filters.  
+Local UI state: React `useState` for dialogs, selection, filters.
 Persisted UI prefs: `storage.ts` (`credentialView`, page size, api key).
+
+---
+
+### Credential governance queries
+
+Governance UI lives in `types/governance.ts`, `api/governance.ts`, `hooks/use-governance.ts`, and `credential-governance-page.tsx`.
+
+- Queries: `['credentials-trash']`, `['credentialHygieneConfig']`, `['import-batches']`, and `['import-batches', batchId]`.
+- Hygiene reports must read `credentialId`/`label` and calculate an absent `acted` count from `quarantined + purged` for compatibility.
+- Restore/purge/real hygiene/batch disposal must invalidate affected credentials, trash, and batches. Topbar refresh must include governance keys.
+- `404`/`501` can mean an older backend lacks the governance route; do not label real 5xx/network incidents as “API not deployed”.
+- Permanent delete and real hygiene/batch operations need the shared confirmation dialog; `purge` applies to recycle entries, while P0 test-result delete is an explicitly confirmed ordinary delete.
+
+Full endpoint and payload matrix: [backend credential governance](../backend/credential-governance.md).
 
 ---
 

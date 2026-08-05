@@ -176,6 +176,69 @@ pub struct KiroCredentials {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_channel: Option<String>,
+
+    /// 账号生命周期：active | quarantine | trash（默认 active；旧 JSON 无字段兼容）
+    #[serde(default)]
+    #[serde(skip_serializing_if = "lifecycle_is_active")]
+    pub lifecycle: CredentialLifecycle,
+
+    /// 进入 quarantine/trash 的时间（RFC3339）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantined_at: Option<String>,
+
+    /// 到期硬删时间（RFC3339）；仅 trash/quarantine 有意义
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purge_after: Option<String>,
+
+    /// 隔离/回收原因（稳定 reasonCode 或短描述，不含 token）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_reason: Option<String>,
+
+    /// 导入批次 ID（P2 最小契约；旧数据为 None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_batch_id: Option<String>,
+}
+
+/// 凭据生命周期（purged 不落盘，硬删即移除）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CredentialLifecycle {
+    #[default]
+    Active,
+    Quarantine,
+    Trash,
+    /// 未知持久化值必须保持不可调度，避免损坏 JSON 意外复活账号。
+    #[serde(other)]
+    Unknown,
+}
+
+impl CredentialLifecycle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Quarantine => "quarantine",
+            Self::Trash => "trash",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "active" | "Active" => Some(Self::Active),
+            "quarantine" | "Quarantine" => Some(Self::Quarantine),
+            "trash" | "Trash" => Some(Self::Trash),
+            _ => None,
+        }
+    }
+
+    /// 非 Active 时调度层必须视为不可用
+    pub fn is_schedulable(self) -> bool {
+        matches!(self, Self::Active)
+    }
+}
+
+fn lifecycle_is_active(value: &CredentialLifecycle) -> bool {
+    matches!(value, CredentialLifecycle::Active)
 }
 
 /// 判断是否为零（用于跳过序列化）
@@ -236,6 +299,11 @@ impl std::fmt::Debug for KiroCredentials {
             .field("endpoint", &self.endpoint)
             .field("groups", &self.groups)
             .field("source_channel", &self.source_channel)
+            .field("lifecycle", &self.lifecycle)
+            .field("quarantined_at", &self.quarantined_at)
+            .field("purge_after", &self.purge_after)
+            .field("quarantine_reason", &self.quarantine_reason)
+            .field("import_batch_id", &self.import_batch_id)
             .finish()
     }
 }
@@ -654,6 +722,11 @@ mod tests {
             endpoint: None,
             groups: vec![],
             source_channel: None,
+            lifecycle: Default::default(),
+            quarantined_at: None,
+            purge_after: None,
+            quarantine_reason: None,
+            import_batch_id: None,
         };
 
         let json = creds.to_pretty_json().unwrap();
@@ -687,6 +760,34 @@ mod tests {
             Some("2026-07-29T00:00:00Z")
         );
         assert_eq!(parsed.self_heal_model.as_deref(), Some("claude-sonnet-4.8"));
+    }
+
+    #[test]
+    fn lifecycle_defaults_for_old_json() {
+        let json = r#"{
+            "refreshToken": "legacy",
+            "authMethod": "social",
+            "disabled": true,
+            "disabledReason": "Suspended"
+        }"#;
+        let parsed = KiroCredentials::from_json(json).unwrap();
+        assert_eq!(parsed.lifecycle, CredentialLifecycle::Active);
+        assert!(parsed.quarantined_at.is_none());
+        assert!(parsed.purge_after.is_none());
+        assert!(parsed.import_batch_id.is_none());
+        assert_eq!(parsed.disabled_reason.as_deref(), Some("Suspended"));
+    }
+
+    #[test]
+    fn unknown_lifecycle_is_not_schedulable() {
+        let json = r#"{
+            "refreshToken": "legacy",
+            "authMethod": "social",
+            "lifecycle": "futureState"
+        }"#;
+        let parsed = KiroCredentials::from_json(json).unwrap();
+        assert_eq!(parsed.lifecycle, CredentialLifecycle::Unknown);
+        assert!(!parsed.lifecycle.is_schedulable());
     }
 
     #[test]
@@ -878,6 +979,11 @@ mod tests {
             endpoint: None,
             groups: vec![],
             source_channel: None,
+            lifecycle: Default::default(),
+            quarantined_at: None,
+            purge_after: None,
+            quarantine_reason: None,
+            import_batch_id: None,
         };
 
         let json = creds.to_pretty_json().unwrap();
@@ -921,6 +1027,11 @@ mod tests {
             endpoint: None,
             groups: vec![],
             source_channel: None,
+            lifecycle: Default::default(),
+            quarantined_at: None,
+            purge_after: None,
+            quarantine_reason: None,
+            import_batch_id: None,
         };
 
         let json = creds.to_pretty_json().unwrap();
@@ -1047,6 +1158,11 @@ mod tests {
             endpoint: None,
             groups: vec![],
             source_channel: None,
+            lifecycle: Default::default(),
+            quarantined_at: None,
+            purge_after: None,
+            quarantine_reason: None,
+            import_batch_id: None,
         };
 
         let json = original.to_pretty_json().unwrap();

@@ -16,6 +16,9 @@ pub enum AdminServiceError {
     /// 凭据不存在
     NotFound { id: u64 },
 
+    /// 通用资源不存在（批次 ID 等非 u64 资源）
+    ResourceNotFound { message: String },
+
     /// 上游服务调用失败（网络、API 错误等）
     UpstreamError(String),
 
@@ -35,6 +38,7 @@ impl fmt::Display for AdminServiceError {
             AdminServiceError::NotFound { id } => {
                 write!(f, "凭据不存在: {}", id)
             }
+            AdminServiceError::ResourceNotFound { message } => write!(f, "{}", message),
             AdminServiceError::UpstreamError(_) => write!(f, "上游服务请求失败"),
             AdminServiceError::RateLimited { .. } => write!(f, "上游请求过于频繁，请稍后重试"),
             AdminServiceError::InternalError(msg) => write!(f, "内部错误: {}", msg),
@@ -49,7 +53,9 @@ impl AdminServiceError {
     /// 获取对应的 HTTP 状态码
     pub fn status_code(&self) -> StatusCode {
         match self {
-            AdminServiceError::NotFound { .. } => StatusCode::NOT_FOUND,
+            AdminServiceError::NotFound { .. } | AdminServiceError::ResourceNotFound { .. } => {
+                StatusCode::NOT_FOUND
+            }
             AdminServiceError::UpstreamError(_) => StatusCode::BAD_GATEWAY,
             AdminServiceError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             AdminServiceError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -60,7 +66,9 @@ impl AdminServiceError {
     /// 转换为 API 错误响应
     pub fn into_response(self) -> AdminErrorResponse {
         match &self {
-            AdminServiceError::NotFound { .. } => AdminErrorResponse::not_found(self.to_string()),
+            AdminServiceError::NotFound { .. } | AdminServiceError::ResourceNotFound { .. } => {
+                AdminErrorResponse::not_found(self.to_string())
+            }
             AdminServiceError::UpstreamError(_) => AdminErrorResponse::api_error(self.to_string()),
             AdminServiceError::RateLimited { .. } => {
                 AdminErrorResponse::rate_limit(self.to_string())
@@ -124,5 +132,14 @@ mod tests {
         let body = String::from_utf8(body.to_vec()).unwrap();
         assert!(!body.contains(secret));
         assert!(body.contains("上游服务请求失败"));
+    }
+
+    #[test]
+    fn resource_not_found_is_404() {
+        let err = AdminServiceError::ResourceNotFound {
+            message: "导入批次不存在: abc".into(),
+        };
+        assert_eq!(err.status_code(), StatusCode::NOT_FOUND);
+        assert_eq!(err.to_string(), "导入批次不存在: abc");
     }
 }

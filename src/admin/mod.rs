@@ -25,13 +25,20 @@ mod service;
 pub mod types;
 mod binary_update;
 pub mod client_keys;
+pub mod credential_governance;
 pub mod groups;
+pub mod import_batches;
 pub mod model_mapping;
 pub mod usage_stats;
 pub mod trace_db;
 
 pub use client_keys::ClientKeyManager;
+pub use credential_governance::{
+    classify_probe_result, CredentialHygieneConfig, CredentialLifecycle, HygieneRunReport,
+    ProbeClassifyInput, ProbeClassification, ProbeDisposition, ProbeReasonCode,
+};
 pub use groups::GroupManager;
+pub use import_batches::ImportBatchManager;
 pub use model_mapping::{ModelMappingManager, SharedModelMappingManager};
 pub use middleware::AdminState;
 pub use router::create_admin_router;

@@ -15,6 +15,7 @@
 | [Quality](./quality-guidelines.md) | Style, tests, forbidden patterns |
 | [Anthropic Layer](./anthropic-layer.md) | Compatible API, conversion, SSE |
 | [Credential Scheduling](./credential-scheduling.md) | Pool, LB, failover, self-heal, pin test |
+| [Credential Governance](./credential-governance.md) | Lifecycle, recycle bin, hygiene, import batches |
 | [Model Mapping](./model-mapping.md) | Request-time source→target rewrite (empty default) |
 
 ---

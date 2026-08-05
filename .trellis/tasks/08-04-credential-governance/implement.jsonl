@@ -1,0 +1,9 @@
+{"file":".trellis/spec/backend/index.md","reason":"Backend spec entrypoint and verification commands for Rust Admin/API changes."}
+{"file":".trellis/spec/backend/persistence-guidelines.md","reason":"Required locking, serde defaults, atomic JSON persistence, and secret handling for lifecycle/config fields."}
+{"file":".trellis/spec/backend/credential-scheduling.md","reason":"Existing credential selection, failure reporting, self-heal, pin-test, and anti-pattern contracts."}
+{"file":".trellis/spec/backend/error-handling.md","reason":"Failure classification, Admin error mapping, retry boundaries, and self-heal safety rules."}
+{"file":".trellis/spec/guides/cross-layer-thinking-guide.md","reason":"Cross-layer contract checklist for Rust DTO and embedded React Admin UI changes."}
+{"file":".trellis/tasks/08-04-credential-governance/research/backend-lifecycle.md","reason":"Source-backed backend lifecycle, delete/disable/reset, pin-test, and self-heal evidence."}
+{"file":".trellis/tasks/08-04-credential-governance/research/frontend-disposition.md","reason":"Source-backed existing Admin UI test dialog, batch actions, query invalidation, and P0/P1/P2 boundaries."}
+{"file":".trellis/tasks/08-04-credential-governance/research/scheduler-import.md","reason":"Source-backed background task, Config, credentials persistence, and batch import integration points."}
+{"file":".trellis/tasks/08-04-credential-governance/research/safety-acceptance.md","reason":"Unified disposition matrix, automatic-cleanup safety valves, and black-box acceptance cases."}

@@ -74,6 +74,21 @@ pub struct CredentialStatusItem {
     /// 账号来源渠道（纯备注）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_channel: Option<String>,
+    /// 生命周期：active | quarantine | trash
+    #[serde(default)]
+    pub lifecycle: String,
+    /// 进入隔离/回收站时间
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantined_at: Option<String>,
+    /// 到期硬删时间
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purge_after: Option<String>,
+    /// 隔离原因（无 token）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_reason: Option<String>,
+    /// 导入批次 ID
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_batch_id: Option<String>,
     /// 凭据余额（从缓存中读取的最近一次结果，可能为 None）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balance: Option<BalanceResponse>,
@@ -263,6 +278,9 @@ pub struct BatchImportRequest {
     /// `false`：仅 add 落库（"直接导入"），不取余额、不回滚。
     #[serde(default = "default_batch_verify")]
     pub verify: bool,
+    /// 可选批次标签（写入 import_batches.json，不含敏感信息）
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 fn default_batch_verify() -> bool {
@@ -293,6 +311,9 @@ pub struct BatchImportEvent {
     /// failed 且已回滚（删除）时为 true
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rolled_back: Option<bool>,
+    /// 服务端生成的导入批次 ID（逐条事件与 summary 均携带）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
     /// 仅 summary 事件填充
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<BatchImportSummary>,
@@ -309,6 +330,8 @@ pub struct BatchImportSummary {
     pub duplicate: usize,
     pub failed: usize,
     pub rolled_back: usize,
+    /// 与事件级 batchId 相同，便于前端只读 summary
+    pub batch_id: String,
 }
 
 // ============ 余额查询 ============
@@ -433,6 +456,154 @@ pub struct CredentialResponseTestResponse {
     pub response_snippet: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// 统一处置建议：keep / deleteCandidate / disableCandidate / cooldown / environmentError / unknown
+    pub disposition: super::credential_governance::ProbeDisposition,
+    /// 稳定原因码
+    pub reason_code: super::credential_governance::ProbeReasonCode,
+    /// 中文原因说明
+    pub reason_label: String,
+}
+
+/// 将凭据移入回收站 / 隔离区
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuarantineCredentialRequest {
+    /// 原因码或短描述（无 token）
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// 保留天数；缺省用 hygiene retentionDays（默认 7）
+    #[serde(default)]
+    pub retention_days: Option<u32>,
+    /// 目标生命周期，默认 trash
+    #[serde(default)]
+    pub lifecycle: Option<String>,
+}
+
+/// 回收站列表响应
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialTrashListResponse {
+    pub total: usize,
+    pub credentials: Vec<CredentialStatusItem>,
+}
+
+// ============ 凭据自动卫生 ============
+
+/// 卫生配置响应 / 请求体（camelCase，与 CredentialHygieneConfig 对齐）
+pub type CredentialHygieneConfigResponse = super::credential_governance::CredentialHygieneConfig;
+
+/// 更新卫生配置（字段缺省表示不修改）
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetCredentialHygieneConfigRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+    #[serde(default)]
+    pub interval_secs: Option<u64>,
+    #[serde(default)]
+    pub retention_days: Option<u32>,
+    #[serde(default)]
+    pub max_actions_per_run: Option<u32>,
+    #[serde(default)]
+    pub min_available: Option<u32>,
+    #[serde(default)]
+    pub auto_quarantine_suspended: Option<bool>,
+    #[serde(default)]
+    pub auto_quarantine_invalid_refresh_token: Option<bool>,
+}
+
+/// 手动触发卫生任务
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HygieneRunRequest {
+    /// 不传则使用当前配置的 dryRun
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
+/// 卫生任务报告（与 HygieneRunReport 同形，便于 handler 直接返回）
+pub type HygieneRunResponse = super::credential_governance::HygieneRunReport;
+
+// ============ 导入批次 ============
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBatchItem {
+    pub batch_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    pub success_count: usize,
+    pub duplicate_count: usize,
+    pub failed_count: usize,
+    pub rolled_back_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBatchesResponse {
+    pub total: usize,
+    pub batches: Vec<ImportBatchItem>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBatchCredentialItem {
+    pub id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_channel: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBatchDetailResponse {
+    pub batch: ImportBatchItem,
+    pub credentials: Vec<ImportBatchCredentialItem>,
+}
+
+/// 整批处置动作
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchDisposeRequest {
+    /// delete | disable | restore | purge
+    pub action: String,
+    /// 省略则处置整批；传入则仅处置子集
+    #[serde(default)]
+    pub ids: Option<Vec<u64>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchDisposeResponse {
+    pub success: bool,
+    pub message: String,
+    pub acted: usize,
+    pub failed: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub errors: Option<Vec<BatchDisposeErrorItem>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchDisposeErrorItem {
+    pub id: u64,
+    pub error: String,
 }
 
 // ============ 一键超额 ============

@@ -60,6 +60,10 @@ export function TopbarTools({ compact = false }: TopbarToolsProps) {
     queryClient.invalidateQueries({ queryKey: ['stats'] })
     queryClient.invalidateQueries({ queryKey: ['current-credential-models'] })
     queryClient.invalidateQueries({ queryKey: ['credential-models'] })
+    // 账号治理（P1/P2）
+    queryClient.invalidateQueries({ queryKey: ['credentials-trash'] })
+    queryClient.invalidateQueries({ queryKey: ['credentialHygieneConfig'] })
+    queryClient.invalidateQueries({ queryKey: ['import-batches'] })
     toast.success('已刷新')
   }
 

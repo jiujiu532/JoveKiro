@@ -1,0 +1,11 @@
+{"file":".trellis/spec/backend/index.md","reason":"Backend quality and verification entrypoint for review."}
+{"file":".trellis/spec/backend/persistence-guidelines.md","reason":"Review durable lifecycle/config/batch state for safe locks, defaults, atomic writes, and no secret leakage."}
+{"file":".trellis/spec/backend/credential-scheduling.md","reason":"Review interactions with availability filters, self-heal, cooldowns, groups, and pin tests."}
+{"file":".trellis/spec/backend/error-handling.md","reason":"Review classification and Admin HTTP error behavior, retry limits, and non-destructive failure handling."}
+{"file":".trellis/spec/frontend/index.md","reason":"Frontend Admin UI build and embed constraints for review."}
+{"file":".trellis/spec/frontend/api-and-state.md","reason":"Review React Query keys, DTO mirror, SSE import path, and mutation invalidation."}
+{"file":".trellis/spec/frontend/quality-guidelines.md","reason":"Review UI safety, component boundaries, and build requirements."}
+{"file":".trellis/tasks/08-04-credential-governance/research/backend-lifecycle.md","reason":"Backend lifecycle evidence and test matrix for review."}
+{"file":".trellis/tasks/08-04-credential-governance/research/frontend-disposition.md","reason":"Frontend result-page and cache consistency evidence for review."}
+{"file":".trellis/tasks/08-04-credential-governance/research/scheduler-import.md","reason":"Background task, persistence, and import evidence for review."}
+{"file":".trellis/tasks/08-04-credential-governance/research/safety-acceptance.md","reason":"Safety matrix and black-box acceptance cases for review."}

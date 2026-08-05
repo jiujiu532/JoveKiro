@@ -209,6 +209,8 @@ export interface BatchImportItemEvent {
   error?: string
   /** failed 且已回滚（删除）时为 true */
   rolledBack?: boolean
+  /** 服务端生成的导入批次 ID（P2；旧后端可能缺字段） */
+  batchId?: string
 }
 
 /** 批量导入末尾汇总事件 */
@@ -220,6 +222,8 @@ export interface BatchImportSummary {
   duplicate: number
   failed: number
   rolledBack: number
+  /** 服务端生成的导入批次 ID（P2；旧后端可能缺字段） */
+  batchId?: string
 }
 
 export interface BatchImportCredentialsRequest {
@@ -228,6 +232,8 @@ export interface BatchImportCredentialsRequest {
   concurrency?: number
   /** 是否验活。true（缺省）：add 后取余额校验 + 失败回滚；false：仅 add 落库（直接导入） */
   verify?: boolean
+  /** 可选批次标签（写入 import_batches.json，不含敏感信息） */
+  label?: string
 }
 
 /**

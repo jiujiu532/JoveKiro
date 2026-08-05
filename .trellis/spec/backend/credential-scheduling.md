@@ -1,6 +1,6 @@
 # Credential Scheduling
 
-> Core: `src/kiro/token_manager.rs` + `src/kiro/provider.rs`  
+> Core: `src/kiro/token_manager.rs` + `src/kiro/provider.rs`
 > Model: `src/kiro/model/credentials.rs`
 
 ---
@@ -23,11 +23,12 @@ Entry keys never replace upstream tokens.
 
 Filter available entries:
 
-1. Not disabled  
-2. Not in throttle cooldown (`throttled_until`)  
-3. Group match (`group_matches`)  
-4. Model support (cache: prefer confirmed; skip unsupported)  
-5. Opus / subscription gates where applicable  
+1. Not disabled
+2. `lifecycle.is_schedulable()` (`active` only; unknown/recycle entries are excluded)
+3. Not in throttle cooldown (`throttled_until`)
+4. Group match (`group_matches`)
+5. Model support (cache: prefer confirmed; skip unsupported)
+6. Opus / subscription gates where applicable
 
 Then:
 
@@ -40,17 +41,27 @@ Runtime config via Admin `GET|PUT /config/load-balancing`.
 
 ---
 
+### Account governance lifecycle
+
+Lifecycle is a second scheduling gate in addition to `disabled`: `active` is schedulable; `quarantine`, `trash`, and unknown persisted values are not. Only `restore_credential` may transition a recycle entry back to active.
+
+Do not use reset, token reload, force refresh, Social/IdC re-login, or manual enable as a covert restore path. Those operations must reject a non-active entry before mutating token or health state. `purge_credential` is recycle-only; explicit active-account removal uses ordinary delete.
+
+See [Credential Governance](./credential-governance.md) for Admin API, hygiene, batch, persistence, and complete error/test contracts.
+
+---
+
 ## Token refresh
 
 `refresh_token` branches:
 
-1. API key credentials — no refresh  
-2. `external_idp` — IdP token endpoint (host allowlist)  
-3. IdC / builder-id / iam — OIDC token URL  
-4. Social — Kiro desktop auth refresh URL  
+1. API key credentials — no refresh
+2. `external_idp` — IdP token endpoint (host allowlist)
+3. IdC / builder-id / iam — OIDC token URL
+4. Social — Kiro desktop auth refresh URL
 
-Expiry: treat as expired ~5 minutes early. Use refresh locks to avoid stampedes.  
-`invalid_grant`: try file reload (IDE rotation), else disable as invalid refresh token.  
+Expiry: treat as expired ~5 minutes early. Use refresh locks to avoid stampedes.
+`invalid_grant`: try file reload (IDE rotation), else disable as invalid refresh token.
 IdC relogin must replace client_id/secret bundle together (0.7.4 fix).
 
 ---
@@ -135,15 +146,15 @@ Credential CRUD, batch import (SSE), social/IdC login & relogin, force refresh, 
 
 ## Anti-patterns
 
-- Selecting credentials while ignoring Key group  
-- Permanent disable on transient network errors  
-- Self-healing Suspended accounts  
-- Refreshing API-key credentials  
-- Duplicating LB logic in anthropic handlers  
+- Selecting credentials while ignoring Key group
+- Permanent disable on transient network errors
+- Self-healing Suspended accounts
+- Refreshing API-key credentials
+- Duplicating LB logic in anthropic handlers
 
 ---
 
 ## Reference tests
 
-Self-heal and balanced selection tests live in `token_manager.rs` `mod tests`.  
+Self-heal and balanced selection tests live in `token_manager.rs` `mod tests`.
 Classifier tests: `endpoint/mod.rs`.

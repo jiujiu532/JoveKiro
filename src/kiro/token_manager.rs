@@ -1078,6 +1078,16 @@ pub struct CredentialEntrySnapshot {
     /// 账号来源渠道（纯备注）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_channel: Option<String>,
+    /// 生命周期 active|quarantine|trash
+    pub lifecycle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantined_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purge_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_batch_id: Option<String>,
 }
 
 /// 凭据管理器状态快照
@@ -1358,6 +1368,15 @@ impl MultiTokenManager {
                 entry.disabled = true;
                 entry.disabled_reason = Some(DisabledReason::InvalidConfig);
             }
+            // 生命周期非 Active 时强制 disabled，防止旧/损坏 JSON 仍参与调度
+            if !entry.credentials.lifecycle.is_schedulable() && !entry.disabled {
+                tracing::warn!(
+                    "凭据 #{} lifecycle={} 但 disabled=false，已强制禁用以保持调度不变量",
+                    entry.id,
+                    entry.credentials.lifecycle.as_str()
+                );
+                entry.disabled = true;
+            }
         }
 
         // 检测重复 ID
@@ -1375,7 +1394,7 @@ impl MultiTokenManager {
         // 选择初始凭据：优先级最高（priority 最小）的可用凭据，无可用凭据时为 0
         let initial_id = entries
             .iter()
-            .filter(|e| !e.disabled)
+            .filter(|e| !e.disabled && e.credentials.lifecycle.is_schedulable())
             .min_by_key(|e| e.credentials.priority)
             .map(|e| e.id)
             .unwrap_or(0);
@@ -1628,6 +1647,7 @@ impl MultiTokenManager {
             .iter()
             .filter(|entry| {
                 !entry.disabled
+                    && entry.credentials.lifecycle.is_schedulable()
                     && !entry
                         .throttled_until
                         .map(|until| until > now)
@@ -1720,6 +1740,7 @@ impl MultiTokenManager {
             .iter()
             .filter(|e| {
                 !e.disabled
+                    && e.credentials.lifecycle.is_schedulable()
                     && !e.throttled_until.map(|t| t > now).unwrap_or(false)
                     && !e.rate_limited_until.map(|t| t > now).unwrap_or(false)
                     && group_matches(&e.credentials.groups, group)
@@ -1740,6 +1761,7 @@ impl MultiTokenManager {
         now: Instant,
     ) -> bool {
         !entry.disabled
+            && entry.credentials.lifecycle.is_schedulable()
             && !entry
                 .throttled_until
                 .map(|until| until > now)
@@ -1882,6 +1904,13 @@ impl MultiTokenManager {
                 .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
             if entry.disabled {
                 anyhow::bail!("凭据 #{} 已禁用", id);
+            }
+            if !entry.credentials.lifecycle.is_schedulable() {
+                anyhow::bail!(
+                    "凭据 #{} 处于生命周期 {}，不可用于 pin 测",
+                    id,
+                    entry.credentials.lifecycle.as_str()
+                );
             }
             entry.credentials.clone()
         };
@@ -2054,7 +2083,7 @@ impl MultiTokenManager {
         // 选择优先级最高的未禁用凭据（不排除当前凭据）
         if let Some(best) = entries
             .iter()
-            .filter(|e| !e.disabled)
+            .filter(|e| !e.disabled && e.credentials.lifecycle.is_schedulable())
             .min_by_key(|e| e.credentials.priority)
         {
             if best.id != *current_id {
@@ -2316,17 +2345,27 @@ impl MultiTokenManager {
                 entry.credentials.refresh_token = new_refresh_token;
                 entry.credentials.access_token = new_access_token;
                 entry.credentials.expires_at = new_expires_at;
-                entry.disabled = false;
-                entry.disabled_reason = None;
+                // 生命周期门禁：quarantine/trash 不得因文件轮换半启用。
+                // 仅 active 才清 disabled；回收站账号只更新 token，仍需 restore。
+                if entry.credentials.lifecycle.is_schedulable() {
+                    entry.disabled = false;
+                    entry.disabled_reason = None;
+                    entry.failure_count = 0;
+                } else {
+                    tracing::warn!(
+                        "凭据 #{} 处于 {}，文件 refreshToken 已更新但仍保持禁用，需先 restore",
+                        id,
+                        entry.credentials.lifecycle.as_str()
+                    );
+                }
                 entry.refresh_failure_count = 0;
-                entry.failure_count = 0;
             }
         }
 
         self.invalidate_model_cache(id);
 
         tracing::info!(
-            "凭据 #{} 从文件检测到新 refreshToken（疑似 IDE token rotation），已自动恢复，将重试",
+            "凭据 #{} 从文件检测到新 refreshToken（疑似 IDE token rotation），token 已更新",
             id
         );
         true
@@ -2676,6 +2715,7 @@ impl MultiTokenManager {
             let mut entries = self.entries.lock();
             for entry in entries.iter_mut() {
                 if !entry.disabled
+                    || !entry.credentials.lifecycle.is_schedulable()
                     || entry.disabled_reason != Some(DisabledReason::TooManyFailures)
                     || !credential_matches_request(&entry.credentials, model, group)
                     || self.cached_model_support(entry.id, model) == CachedModelSupport::Unsupported
@@ -2940,7 +2980,11 @@ impl MultiTokenManager {
         // 选择优先级最高的未禁用凭据（排除当前凭据）
         if let Some(next) = entries
             .iter()
-            .filter(|e| !e.disabled && e.id != *current_id)
+            .filter(|e| {
+                !e.disabled
+                    && e.credentials.lifecycle.is_schedulable()
+                    && e.id != *current_id
+            })
             .min_by_key(|e| e.credentials.priority)
         {
             *current_id = next.id;
@@ -2952,7 +2996,9 @@ impl MultiTokenManager {
             true
         } else {
             // 没有其他可用凭据，检查当前凭据是否可用
-            entries.iter().any(|e| e.id == *current_id && !e.disabled)
+            entries.iter().any(|e| {
+                e.id == *current_id && !e.disabled && e.credentials.lifecycle.is_schedulable()
+            })
         }
     }
 
@@ -2992,6 +3038,7 @@ impl MultiTokenManager {
             .iter()
             .filter(|e| {
                 !e.disabled
+                    && e.credentials.lifecycle.is_schedulable()
                     && !e.throttled_until.map(|t| t > now).unwrap_or(false)
                     && !e.rate_limited_until.map(|t| t > now).unwrap_or(false)
             })
@@ -3064,6 +3111,11 @@ impl MultiTokenManager {
                     endpoint: e.credentials.endpoint.clone(),
                     groups: e.credentials.groups.clone(),
                     source_channel: e.credentials.source_channel.clone(),
+                    lifecycle: e.credentials.lifecycle.as_str().to_string(),
+                    quarantined_at: e.credentials.quarantined_at.clone(),
+                    purge_after: e.credentials.purge_after.clone(),
+                    quarantine_reason: e.credentials.quarantine_reason.clone(),
+                    import_batch_id: e.credentials.import_batch_id.clone(),
                 })
                 .collect(),
             current_id,
@@ -3080,6 +3132,13 @@ impl MultiTokenManager {
                 .iter_mut()
                 .find(|e| e.id == id)
                 .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+            if !disabled && !entry.credentials.lifecycle.is_schedulable() {
+                anyhow::bail!(
+                    "凭据 #{} 处于 {}，请先调用 restore 恢复",
+                    id,
+                    entry.credentials.lifecycle.as_str()
+                );
+            }
             entry.disabled = disabled;
             if !disabled {
                 // 启用时重置失败计数
@@ -3260,10 +3319,23 @@ impl MultiTokenManager {
                 .iter_mut()
                 .find(|e| e.id == id)
                 .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+            if !entry.credentials.lifecycle.is_schedulable() {
+                anyhow::bail!(
+                    "凭据 #{} 处于 {}，请先调用 restore 恢复",
+                    id,
+                    entry.credentials.lifecycle.as_str()
+                );
+            }
             if entry.disabled_reason == Some(DisabledReason::InvalidConfig) {
                 anyhow::bail!("凭据 #{} 因配置无效被禁用，请修正配置后重启服务", id);
             }
             entry.reset_health();
+            // 管理端显式重置时，同时清掉回收站/隔离生命周期
+            entry.credentials.lifecycle =
+                crate::kiro::model::credentials::CredentialLifecycle::Active;
+            entry.credentials.quarantined_at = None;
+            entry.credentials.purge_after = None;
+            entry.credentials.quarantine_reason = None;
         }
         // 持久化更改
         self.persist_credentials()?;
@@ -4080,6 +4152,124 @@ impl MultiTokenManager {
         Ok(())
     }
 
+    /// 将凭据移入 quarantine/trash：禁用调度并写入生命周期字段。
+    ///
+    /// `lifecycle` 仅接受 Quarantine / Trash；`retention_days` 用于计算 purge_after。
+    pub fn quarantine_credential(
+        &self,
+        id: u64,
+        lifecycle: crate::kiro::model::credentials::CredentialLifecycle,
+        reason: Option<String>,
+        retention_days: u32,
+    ) -> anyhow::Result<()> {
+        use crate::kiro::model::credentials::CredentialLifecycle;
+        use chrono::{Duration, Utc};
+
+        if !matches!(
+            lifecycle,
+            CredentialLifecycle::Quarantine | CredentialLifecycle::Trash
+        ) {
+            anyhow::bail!(
+                "quarantine 仅支持 quarantine/trash，收到: {}",
+                lifecycle.as_str()
+            );
+        }
+        let now = Utc::now();
+        let days = retention_days.max(1) as i64;
+        let purge_after = (now + Duration::days(days)).to_rfc3339();
+        let reason = reason
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        {
+            let mut entries = self.entries.lock();
+            let entry = entries
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+            // 调度不可用：disabled + 非 Active lifecycle 双保险
+            entry.disabled = true;
+            // 不覆盖已有 disabled_reason（如 Suspended）；无原因时不伪造 Manual，
+            // 避免 hygiene 把人工回收站与 Manual 永久禁用混淆。
+            entry.credentials.lifecycle = lifecycle;
+            entry.credentials.quarantined_at = Some(now.to_rfc3339());
+            entry.credentials.purge_after = Some(purge_after);
+            entry.credentials.quarantine_reason = reason.clone();
+            entry.clear_self_heal_streak();
+        }
+        {
+            let current_id = *self.current_id.lock();
+            if current_id == id {
+                self.select_highest_priority();
+            }
+        }
+        self.persist_credentials()?;
+        tracing::info!(
+            "凭据 #{} 已进入 {}（reason={:?}）",
+            id,
+            lifecycle.as_str(),
+            reason
+        );
+        Ok(())
+    }
+
+    /// 从 quarantine/trash 恢复为 active 并重新参与调度。
+    pub fn restore_credential(&self, id: u64) -> anyhow::Result<()> {
+        use crate::kiro::model::credentials::CredentialLifecycle;
+        {
+            let mut entries = self.entries.lock();
+            let entry = entries
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+            if entry.credentials.lifecycle.is_schedulable() {
+                anyhow::bail!("凭据 #{} 不在回收站/隔离区", id);
+            }
+            if entry.disabled_reason == Some(DisabledReason::InvalidConfig) {
+                anyhow::bail!("凭据 #{} 因配置无效被禁用，请修正配置后重启服务", id);
+            }
+            entry.reset_health();
+            entry.credentials.lifecycle = CredentialLifecycle::Active;
+            entry.credentials.quarantined_at = None;
+            entry.credentials.purge_after = None;
+            entry.credentials.quarantine_reason = None;
+        }
+        self.persist_credentials()?;
+        tracing::info!("凭据 #{} 已从回收站/隔离区恢复", id);
+        Ok(())
+    }
+
+    /// 明确硬删除（purge）。仅允许 quarantine/trash；active 须先隔离或走普通 delete。
+    pub fn purge_credential(&self, id: u64) -> anyhow::Result<()> {
+        use crate::kiro::model::credentials::CredentialLifecycle;
+        {
+            let entries = self.entries.lock();
+            let entry = entries
+                .iter()
+                .find(|e| e.id == id)
+                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+            if !matches!(
+                entry.credentials.lifecycle,
+                CredentialLifecycle::Quarantine | CredentialLifecycle::Trash
+            ) {
+                anyhow::bail!(
+                    "凭据 #{} 处于 {}，仅 quarantine/trash 可 purge；请先移入回收站或使用普通删除",
+                    id,
+                    entry.credentials.lifecycle.as_str()
+                );
+            }
+        }
+        self.delete_credential(id)
+    }
+
+    /// 列出非 Active 生命周期的凭据快照（回收站/隔离区）。
+    pub fn list_trash_entries(&self) -> Vec<CredentialEntrySnapshot> {
+        self.snapshot()
+            .entries
+            .into_iter()
+            .filter(|e| e.lifecycle != "active")
+            .collect()
+    }
+
     /// 更新指定凭据的 refreshToken（Admin API）
     ///
     /// # 前置条件
@@ -4164,6 +4354,15 @@ impl MultiTokenManager {
                 .position(|entry| entry.id == id)
                 .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
 
+            // 生命周期门禁：quarantine/trash 不得经重登半启用（reset_health 会清 disabled）。
+            if !entries[idx].credentials.lifecycle.is_schedulable() {
+                anyhow::bail!(
+                    "凭据 #{} 处于 {}，请先调用 restore 恢复后再重新登录",
+                    id,
+                    entries[idx].credentials.lifecycle.as_str()
+                );
+            }
+
             if refresh_token_duplicate_exists(&entries, &update.refresh_token, Some(idx)) {
                 anyhow::bail!("refreshToken 与其他凭据重复");
             }
@@ -4206,11 +4405,19 @@ impl MultiTokenManager {
             let _guard = self.refresh_lock.lock().await;
             let credentials = {
                 let entries = self.entries.lock();
-                entries
+                let entry = entries
                     .iter()
                     .find(|e| e.id == id)
-                    .map(|e| e.credentials.clone())
-                    .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?
+                    .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+                // 生命周期门禁：回收站/隔离区须先 restore
+                if !entry.credentials.lifecycle.is_schedulable() {
+                    anyhow::bail!(
+                        "凭据 #{} 处于 {}，请先调用 restore 恢复后再强制刷新",
+                        id,
+                        entry.credentials.lifecycle.as_str()
+                    );
+                }
+                entry.credentials.clone()
             };
 
             // 无条件调用 refresh_token
@@ -4222,6 +4429,14 @@ impl MultiTokenManager {
             // 更新 entries 中对应凭据
             let mut entries = self.entries.lock();
             if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+                // 再次校验：并发 quarantine 后不得写回
+                if !entry.credentials.lifecycle.is_schedulable() {
+                    anyhow::bail!(
+                        "凭据 #{} 处于 {}，请先调用 restore 恢复后再强制刷新",
+                        id,
+                        entry.credentials.lifecycle.as_str()
+                    );
+                }
                 entry.credentials = new_creds;
                 entry.refresh_failure_count = 0;
             }
@@ -6919,5 +7134,170 @@ mod tests {
 
         // 但 g2 仍可用
         assert!(manager.acquire_context(None, Some("g2")).await.is_ok());
+    }
+
+    #[test]
+    fn quarantine_restore_purge_lifecycle_roundtrip() {
+        let manager = MultiTokenManager::new(
+            Config::default(),
+            vec![
+                KiroCredentials {
+                    refresh_token: Some("rt-a".into()),
+                    priority: 0,
+                    ..Default::default()
+                },
+                KiroCredentials {
+                    refresh_token: Some("rt-b".into()),
+                    priority: 1,
+                    ..Default::default()
+                },
+            ],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(manager.available_count(), 2);
+        manager
+            .quarantine_credential(
+                1,
+                crate::kiro::model::credentials::CredentialLifecycle::Trash,
+                Some("suspended".into()),
+                7,
+            )
+            .unwrap();
+
+        let snap = manager.snapshot();
+        let entry = snap.entries.iter().find(|e| e.id == 1).unwrap();
+        assert_eq!(entry.lifecycle, "trash");
+        assert!(entry.disabled);
+        assert!(entry.quarantined_at.is_some());
+        assert!(entry.purge_after.is_some());
+        assert_eq!(entry.quarantine_reason.as_deref(), Some("suspended"));
+        assert_eq!(manager.available_count(), 1);
+        assert_eq!(manager.list_trash_entries().len(), 1);
+
+        // trash 不可被 set_disabled(false) 直接启用
+        assert!(manager.set_disabled(1, false).is_err());
+
+        // trash 也不可被 reset 直接复活，必须显式 restore。
+        assert!(manager.reset_and_enable(1).is_err());
+        let still_trashed = manager.snapshot().entries.into_iter().find(|e| e.id == 1).unwrap();
+        assert_eq!(still_trashed.lifecycle, "trash");
+        assert!(still_trashed.disabled);
+
+        manager.restore_credential(1).unwrap();
+        let restored = manager.snapshot().entries.into_iter().find(|e| e.id == 1).unwrap();
+        assert_eq!(restored.lifecycle, "active");
+        assert!(!restored.disabled);
+        assert!(restored.quarantined_at.is_none());
+        assert_eq!(manager.available_count(), 2);
+
+        manager
+            .quarantine_credential(
+                1,
+                crate::kiro::model::credentials::CredentialLifecycle::Quarantine,
+                Some("manual-check".into()),
+                3,
+            )
+            .unwrap();
+        manager.purge_credential(1).unwrap();
+        assert!(manager.snapshot().entries.iter().all(|e| e.id != 1));
+
+        // active 不得直接 purge（须先 quarantine 或走普通 delete）
+        let err = manager.purge_credential(2).expect_err("active purge must fail");
+        assert!(
+            err.to_string().contains("仅 quarantine/trash 可 purge")
+                || err.to_string().contains("active"),
+            "unexpected purge error: {err}"
+        );
+        assert!(manager.snapshot().entries.iter().any(|e| e.id == 2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replace_idc_relogin_rejects_trash_without_partial_enable() {
+        let path = std::env::temp_dir().join(format!(
+            "kiro_test_idc_relogin_trash_{}_{}.json",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        std::fs::write(&path, "[]").unwrap();
+
+        let old_refresh = "old-refresh-token-".repeat(10);
+        let existing = KiroCredentials {
+            id: Some(7),
+            refresh_token: Some(old_refresh.clone()),
+            access_token: Some("old-access".into()),
+            client_id: Some("old-client-id".into()),
+            client_secret: Some("old-client-secret".into()),
+            region: Some("us-east-1".into()),
+            auth_region: Some("us-east-1".into()),
+            start_url: Some("https://view.awsapps.com/start".into()),
+            auth_method: Some("idc".into()),
+            disabled: true,
+            disabled_reason: Some("Suspended".into()),
+            lifecycle: crate::kiro::model::credentials::CredentialLifecycle::Trash,
+            quarantined_at: Some("2026-01-01T00:00:00Z".into()),
+            purge_after: Some("2026-01-08T00:00:00Z".into()),
+            quarantine_reason: Some("suspended".into()),
+            ..KiroCredentials::default()
+        };
+
+        let manager = MultiTokenManager::new(
+            Config::default(),
+            vec![existing],
+            None,
+            Some(path.clone()),
+            true,
+        )
+        .unwrap();
+
+        let err = manager
+            .replace_idc_relogin_credentials(
+                7,
+                IdcReloginCredentials {
+                    access_token: "new-access-token".to_string(),
+                    refresh_token: "new-refresh-token-".repeat(10),
+                    expires_at: Some("2026-07-28T04:00:00Z".to_string()),
+                    client_id: "new-client-id".to_string(),
+                    client_secret: "new-client-secret".to_string(),
+                    region: "ap-southeast-1".to_string(),
+                    start_url: "https://view.awsapps.com/start".to_string(),
+                    provider: "BuilderId".to_string(),
+                },
+            )
+            .await
+            .expect_err("trash relogin must be rejected");
+        assert!(
+            err.to_string().contains("请先调用 restore"),
+            "unexpected error: {err}"
+        );
+
+        let stored = manager.clone_all_credentials().remove(0);
+        assert_eq!(
+            stored.lifecycle,
+            crate::kiro::model::credentials::CredentialLifecycle::Trash
+        );
+        assert!(stored.disabled, "不得被 reset_health 半启用");
+        assert_eq!(stored.access_token.as_deref(), Some("old-access"));
+        assert_eq!(stored.refresh_token.as_deref(), Some(old_refresh.as_str()));
+        assert_eq!(stored.client_id.as_deref(), Some("old-client-id"));
+        assert_eq!(stored.quarantine_reason.as_deref(), Some("suspended"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn old_credentials_json_defaults_lifecycle_active() {
+        let json = r#"[{"id":9,"refreshToken":"old-token","disabled":false}]"#;
+        let creds: Vec<KiroCredentials> = serde_json::from_str(json).unwrap();
+        assert_eq!(creds.len(), 1);
+        assert_eq!(
+            creds[0].lifecycle,
+            crate::kiro::model::credentials::CredentialLifecycle::Active
+        );
+        assert!(creds[0].import_batch_id.is_none());
+        assert!(creds[0].quarantined_at.is_none());
     }
 }

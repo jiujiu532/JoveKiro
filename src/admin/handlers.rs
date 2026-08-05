@@ -20,10 +20,11 @@ use super::{
     trace_db::TraceQuery,
     types::{
         AddCredentialRequest, AddProxyRequest, AssignProxyRequest, AssignRoundRobinRequest,
-        BatchAddProxyRequest, BatchImportEvent, BatchImportRequest, BatchImportSummary,
-        ClientKeyItem, ClientKeysResponse, CompleteSocialLoginRequest, CreateClientKeyRequest,
-        CreateClientKeyResponse, CredentialResponseTestRequest, GlobalProxyResponse,
-        ModelTestRequest, SetAccountThrottleConfigRequest, SetDisabledRequest,
+        BatchAddProxyRequest, BatchDisposeRequest, BatchImportEvent, BatchImportRequest,
+        BatchImportSummary, ClientKeyItem, ClientKeysResponse, CompleteSocialLoginRequest,
+        CreateClientKeyRequest, CreateClientKeyResponse, CredentialResponseTestRequest,
+        GlobalProxyResponse, HygieneRunRequest, ModelTestRequest, QuarantineCredentialRequest,
+        SetAccountThrottleConfigRequest, SetCredentialHygieneConfigRequest, SetDisabledRequest,
         SetGlobalProxyRequest, SetLoadBalancingModeRequest, SetLogGovernanceConfigRequest,
         SetPriorityRequest, SetRetryPolicyRequest, SetSelfHealConfigRequest, SetUpdateConfigRequest,
         StartIdcLoginRequest, StartSocialLoginRequest, SuccessResponse, UpdateAdminKeyRequest,
@@ -245,6 +246,8 @@ pub async fn add_credential(
 /// `verify = true`（缺省）：add 后取余额验活，失败回滚；`verify = false`：仅 add 落库。
 /// 客户端断开（前端 abort / 关闭连接）时，事件写回失败 → 立即停止处理剩余凭据
 /// （已在处理中的至多 concurrency 条会自然结束），从而支持"停止导入"。
+///
+/// 服务端生成 `batchId` 并写入 import_batches.json 与成功凭据的 import_batch_id。
 pub async fn batch_import_credentials(
     State(state): State<AdminState>,
     Json(req): Json<BatchImportRequest>,
@@ -252,17 +255,22 @@ pub async fn batch_import_credentials(
     let concurrency = req.concurrency.unwrap_or(8).clamp(1, 16) as usize;
     let total = req.credentials.len();
     let verify = req.verify;
+    let batch_id = state.service.begin_import_batch(req.label.clone(), total);
 
     let (tx, rx) = futures::channel::mpsc::unbounded::<BatchImportEvent>();
     let service = state.service.clone();
 
     // 单个 orchestrator 任务：buffer_unordered 提供有界并发，逐条把结果写回 SSE 流。
     tokio::spawn(async move {
+        let batch_id_for_items = batch_id.clone();
         let mut work = futures::stream::iter(req.credentials.into_iter().enumerate())
             .map(|(index, cred_req)| {
                 let service = Arc::clone(&service);
+                let batch_id = batch_id_for_items.clone();
                 async move {
-                    let result = service.import_one_credential(cred_req, verify).await;
+                    let result = service
+                        .import_one_credential(cred_req, verify, Some(batch_id))
+                        .await;
                     (index, result)
                 }
             })
@@ -276,7 +284,7 @@ pub async fn batch_import_credentials(
         let mut cancelled = false;
 
         while let Some((index, result)) = work.next().await {
-            let event = result.into_event(index);
+            let event = result.into_event_with_batch(index, &batch_id);
             match event.status.as_str() {
                 "imported" => imported += 1,
                 "verified" => verified += 1,
@@ -294,14 +302,25 @@ pub async fn batch_import_credentials(
             if tx.unbounded_send(event).is_err() {
                 let processed = imported + verified + duplicate + failed;
                 tracing::info!(
-                    "批量导入被客户端中断，停止剩余凭据（已完成 {}/{}）",
+                    "批量导入被客户端中断，停止剩余凭据（已完成 {}/{}，batchId={}）",
                     processed,
-                    total
+                    total,
+                    batch_id
                 );
                 cancelled = true;
                 break;
             }
         }
+
+        let success = imported + verified;
+        service.finalize_import_batch(
+            &batch_id,
+            success,
+            duplicate,
+            failed,
+            rolled_back,
+            cancelled,
+        );
 
         // 仅在正常结束时发汇总；客户端中断则不发（流已被对端关闭）。
         if !cancelled {
@@ -314,6 +333,7 @@ pub async fn batch_import_credentials(
                 subscription: None,
                 error: None,
                 rolled_back: None,
+                batch_id: Some(batch_id.clone()),
                 summary: Some(BatchImportSummary {
                     total,
                     imported,
@@ -321,6 +341,7 @@ pub async fn batch_import_credentials(
                     duplicate,
                     failed,
                     rolled_back,
+                    batch_id: batch_id.clone(),
                 }),
             };
             let _ = tx.unbounded_send(summary);
@@ -351,6 +372,58 @@ pub async fn delete_credential(
     match state.service.delete_credential(id) {
         Ok(_) => Json(SuccessResponse::new(format!("凭据 #{} 已删除", id))).into_response(),
         Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// GET /api/admin/credentials/trash
+/// 列出回收站/隔离区凭据
+pub async fn list_trash_credentials(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.list_trash_credentials())
+}
+
+/// POST /api/admin/credentials/:id/quarantine
+/// 将凭据移入 quarantine/trash
+pub async fn quarantine_credential(
+    State(state): State<AdminState>,
+    Path(id): Path<u64>,
+    Json(payload): Json<QuarantineCredentialRequest>,
+) -> impl IntoResponse {
+    match state.service.quarantine_credential(
+        id,
+        payload.reason,
+        payload.retention_days,
+        payload.lifecycle,
+    ) {
+        Ok(_) => Json(SuccessResponse::new(format!(
+            "凭据 #{} 已移入回收站/隔离区",
+            id
+        )))
+        .into_response(),
+        Err(e) => e.into_http_response(),
+    }
+}
+
+/// POST /api/admin/credentials/:id/restore
+/// 从回收站/隔离区恢复
+pub async fn restore_credential(
+    State(state): State<AdminState>,
+    Path(id): Path<u64>,
+) -> impl IntoResponse {
+    match state.service.restore_credential(id) {
+        Ok(_) => Json(SuccessResponse::new(format!("凭据 #{} 已恢复", id))).into_response(),
+        Err(e) => e.into_http_response(),
+    }
+}
+
+/// DELETE /api/admin/credentials/:id/purge
+/// 明确硬删除（purge）
+pub async fn purge_credential(
+    State(state): State<AdminState>,
+    Path(id): Path<u64>,
+) -> impl IntoResponse {
+    match state.service.purge_credential(id) {
+        Ok(_) => Json(SuccessResponse::new(format!("凭据 #{} 已彻底删除", id))).into_response(),
+        Err(e) => e.into_http_response(),
     }
 }
 
@@ -614,6 +687,68 @@ pub async fn set_self_heal_config(
     Json(payload): Json<SetSelfHealConfigRequest>,
 ) -> impl IntoResponse {
     match state.service.set_self_heal_config(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// GET /api/admin/config/credential-hygiene
+/// 获取凭据自动卫生配置
+pub async fn get_credential_hygiene_config(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.get_credential_hygiene_config())
+}
+
+/// PUT /api/admin/config/credential-hygiene
+/// 更新凭据自动卫生配置（运行时生效 + 持久化 config.json）
+pub async fn set_credential_hygiene_config(
+    State(state): State<AdminState>,
+    Json(payload): Json<SetCredentialHygieneConfigRequest>,
+) -> impl IntoResponse {
+    match state.service.set_credential_hygiene_config(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// POST /api/admin/credentials/hygiene/run
+/// 手动触发一轮卫生任务（可强制 dry-run；不要求总开关开启）
+pub async fn run_credential_hygiene(
+    State(state): State<AdminState>,
+    payload: Option<Json<HygieneRunRequest>>,
+) -> impl IntoResponse {
+    let req = payload.map(|j| j.0).unwrap_or_default();
+    match state.service.run_credential_hygiene(req) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// GET /api/admin/credentials/import-batches
+/// 列出导入批次汇总
+pub async fn list_import_batches(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.list_import_batches())
+}
+
+/// GET /api/admin/credentials/import-batches/:batch_id
+/// 批次详情 + 池中关联凭据（不含 token）
+pub async fn get_import_batch(
+    State(state): State<AdminState>,
+    Path(batch_id): Path<String>,
+) -> impl IntoResponse {
+    match state.service.get_import_batch(&batch_id) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// POST /api/admin/credentials/import-batches/:batch_id/dispose
+/// 整批处置：delete / disable / restore / purge
+pub async fn dispose_import_batch(
+    State(state): State<AdminState>,
+    Path(batch_id): Path<String>,
+    Json(payload): Json<BatchDisposeRequest>,
+) -> impl IntoResponse {
+    match state.service.dispose_import_batch(&batch_id, payload) {
         Ok(response) => Json(response).into_response(),
         Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
     }

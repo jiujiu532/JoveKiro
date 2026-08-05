@@ -329,6 +329,9 @@ async fn main() {
                 .service
                 .start_proxy_health_checker(std::time::Duration::from_secs(300));
 
+            // 启动凭据自动卫生调度器（间隔读热配置；默认关闭 + dry-run）
+            admin_state.service.start_credential_hygiene_scheduler();
+
             // 启动自动更新调度器：每分钟检查一次本地时间，到达 update_auto_apply_time
             // 且开启 update_auto_apply 时执行一次更新；否则静默等待。
             admin_state.service.start_auto_update_scheduler();
