@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 1
-- **Last Active**: 2026-08-03
+- **Total Sessions**: 2
+- **Last Active**: 2026-08-05
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~38 | Active |
+| `journal-1.md` | ~59 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 2 | 2026-08-05 | 完成账号治理 P0-P2 | `704ede0` | `main` |
 | 1 | 2026-08-03 | 参考仓 A+B+C + 测试响应 + 模型映射 | `6a52713`, `51fee7a`, `0ec1d8b`, `53c80ce` | `main` |
 <!-- @@@/auto:session-history -->
 

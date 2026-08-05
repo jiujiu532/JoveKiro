@@ -36,3 +36,24 @@
 ### Status
 
 [OK] **Completed**
+
+
+## Session 2: 完成账号治理 P0-P2
+
+**Date**: 2026-08-05
+**Task**: 完成账号治理 P0-P2
+**Branch**: `main`
+
+### Summary
+
+实现测试响应分类与处置、凭据生命周期回收站、默认关闭的 hygiene 调度、导入批次治理及 Admin UI；补齐重登、Token reload、force refresh 与 purge 的生命周期门禁，并更新跨层 code-spec。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `704ede0` | (see git log) |
+
+### Status
+
+[OK] **Completed**
